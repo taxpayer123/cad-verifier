@@ -1,0 +1,26 @@
+{
+  "provenance": "native_cad",
+  "file": "scissors.brep",
+  "frame": 1,
+  "unit": "mm",
+  "world_aligned": true,
+  "blend_sha256": "416227ca3c3cea4169e0d322fa062176e4d0e745cfba85eff4b4b0a4ac61c9cf",
+  "cad_sha256": "463ba279f10e8b26aa631f2e8a0d3fc8f973736c3f1e96bfa87fcd6dcd0cfe2a",
+  "objects": [
+    {
+      "object": "FixedArm",
+      "child_index": 0,
+      "rigid": true
+    },
+    {
+      "object": "MovingArm",
+      "child_index": 1,
+      "rigid": true
+    },
+    {
+      "object": "PivotPin",
+      "child_index": 2,
+      "rigid": true
+    }
+  ]
+}

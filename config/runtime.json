@@ -1,0 +1,29 @@
+{
+  "blender": "/mnt/yangzhengwen/blender-4.4.3/blender",
+  "worker_timeout": 600,
+  "batch_primary_measurements": true,
+  "experiment_parallelism": 3,
+  "revision_parallelism": 3,
+  "automatic_motion_interference": true,
+  "measurement_batch_size": 32,
+  "cad_python": "/mnt/yangzhengwen/FreeCAD-env/bin/python",
+  "cad_timeout": 600,
+  "cad_static_pair_timeout": 120,
+  "numeric_relative_tolerance": 0.01,
+  "accept_reconstructed_cad": true,
+  "model_header_timeout": 300,
+  "model_timeout": 1200,
+  "model_timeout_retries": null,
+  "quote_repair_limit": 8,
+  "plan_format_retry_limit": 12,
+  "wire_api": "responses",
+  "verification_scope": {
+    "human_operation": "Real human actuation, operating effort and ergonomics; retain modeled actuator geometry and linkage kinematics.",
+    "physical_response": "Actual load, friction, strength, stiffness and fatigue; retain geometric support paths and kinematic motion.",
+    "external_product_comparison": "Comparison to a real product when no reference is supplied; retain explicit dimensions and ratios.",
+    "continuous_certificate": "Mathematical continuous-motion certification; retain sampled interference, clearance and alignment checks."
+  },
+  "project_rules": {
+    "no_volume_interference": {"value": 0, "unit": "ratio", "operator": "<="}
+  }
+}

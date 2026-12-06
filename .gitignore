@@ -1,0 +1,4 @@
+/.venv/
+/config/model.local.json
+/runs/
+__pycache__/

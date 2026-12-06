@@ -1,0 +1,22 @@
+{
+  "version": 2,
+  "allowed_contacts": [],
+  "joints": [
+    {
+      "id": "scissors-pivot",
+      "type": "revolute",
+      "objects": [
+        "FixedArm",
+        "MovingArm",
+        "PivotPin"
+      ],
+      "drive": {
+        "object": "Joint Controls",
+        "property": "opening_deg"
+      },
+      "interface": null,
+      "axis": null,
+      "travel": null
+    }
+  ]
+}
