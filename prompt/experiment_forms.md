@@ -1,7 +1,7 @@
 Return experiment forms using the output envelopes below. These envelopes replace earlier executable JSON examples. Apply the earlier instructions about evidence, controls, applicability, and acceptance criteria.
 
 - Discovery planning: {"probe_forms":[]}
-- Formal planning and revision: {"experiment_forms":[],"deferred":[]}. Each experiment form selects an existing requirement ID using requirement.
+- Formal planning and revision: {"experiment_forms":[],"deferred":[]}. Each experiment form selects an existing requirement ID using requirement. Return at most one deferred row per requirement ID; if several independent obligations lack evidence, put every distinct reason in that row's "reasons" array. Do not omit a reason or duplicate the requirement row.
 - Deferred or measurement mismatch: {"experiment_form":{...}}. Include method and basis when required by the follow-up mode.
 - Deferred diagnostic: {"probe_form":{...},"method":"supported action","basis":"why this probe helps"}.
 - Series follow-up: {"sample_forms":[{"frame":1,"inputs":[],"after":"existing sample ID","criteria":["existing criterion ID"]}]}. The compiler assigns new sample IDs.
@@ -9,12 +9,27 @@ Return experiment forms using the output envelopes below. These envelopes replac
 
 An experiment form fills domain, coverage, purpose, initialization, applicability, bindings, measurements and a schedule. A probe form only needs measurements and a schedule. A diagnostic follow-up probe uses one explicit state.
 
-Each measurement entry fills action (a supported measurement kind), objects (scene IDs), parameters (the measurement-specific fields such as axis, plane or features), and optional checks. Each check fills the usual criterion fields except id and step. For a multi-measurement check, with is an array of one-based measurement slot numbers. Example measurement entry:
-{"action":"dimension","objects":["part"],"parameters":{"axis":0},"checks":[{"type":"numeric","description":"Check minimum width","unit":"m","operator":">=","threshold":0.001,"source":{"type":"requirement","quote":"1 mm","derivation":"mm to m"}}]}
+For a single revolute or prismatic mechanism whose requirement is to open, close,
+or traverse a commanded stroke, use the deterministic `joint_round_trip` template
+instead of spelling out an executable plan. Fill only `template`, `requirement`,
+`frame`, `moving`, `reference`, `axis`, `drive`, `start`, `end`, `max_gap`,
+`pairs`, `bindings`, `description`, and `contract_checks`. The compiler generates
+the reset, full round-trip samples, output measurement, and one interference
+criterion for every selected pair. Do not emit measurement IDs, case IDs,
+sample IDs, or per-sample interference bindings.
 
-Fill either states (explicit frame and input states) or sequence (ordered operation forms using the supported flow operations and their parameters). Omit generated IDs. Optional measurements fields on states and operations select one-based measurement slots. In a check's samples list, use a one-based state or sample operation slot, or [operation slot, sweep point] for a particular sweep point. For supplementary states fill supplements with states or sequence and use the same slot notation in after. Supply travel_sampling when needed. For axis_cycle fill the existing axis_cycle fields and supply measurements:[].
+Each measurement entry fills action (a supported measurement kind), objects (scene IDs), and parameters only when needed (such as axis, plane or features). The compiler supplies an empty parameters object when omitted and still validates measurement-specific fields. In formal experiments put all acceptance checks in the experiment-level checks array, never inside a measurement. Every check must explicitly specify primary, the one-based slot of its primary measurement. Optional with lists other one-based slots (exclude primary). Do not write id or step; the compiler assigns them. Fragment example:
+{"measurements":[{"action":"dimension","objects":["part"],"parameters":{"axis":0}}],"checks":[{"primary":1,"type":"numeric","description":"Check minimum width","unit":"m","operator":">=","threshold":0.001,"source":{"type":"requirement","quote":"1 mm","derivation":"mm to m"}}]}
+
+Put exactly one nonempty states or sequence array directly in the experiment or probe form, e.g. {"states":[{"frame":1,"inputs":[]}]}. Do not emit a schedule field, both arrays, or executable cases/flow fields copied from previous_batch. With states use explicit frames and inputs; with sequence use ordered flow operations. Omit generated IDs. Optional measurements fields on states and operations select one-based measurement slots. In a check's samples list, use a one-based state or sample operation slot, or [operation slot, sweep point] for a particular sweep point. For supplementary states put one states or sequence array directly in supplements and use the same slot notation in after. Supply travel_sampling when needed. For axis_cycle fill the existing axis_cycle fields and supply measurements:[].
 
 The compiler creates experiment, operation, sample, measurement and criterion IDs and materializes the executable plan. Select a range for regular sweeps and use a whole-family action for cyclic axis spacing.
+
+When acceptance_contracts identifies an obligation as driven_motion, set its linked check type to driven_motion (not qualitative) so the compiler preserves it as a series check. When static setup samples and a driven sweep share an experiment, explicitly select only the driven states for the linked series check. In a sequence check, use the sweep operation's one-based slot to select its full sweep. Every selected state must contain the same control, and its commanded value must vary across the selected states.
+
+When acceptance_contracts is supplied, link the actual criterion covering each obligation using contract_checks, an array of obligation IDs for this requirement. A driven_motion check must select a series with distinct commands on the same control and one independent scalar translation or rotation measurement for each named output. Add more channels with with as needed. The verifier checks readback and rejects stationary outputs; keep the actual relationship check as well. A ratio needs compatible distinct operands. For coupling, demonstrate engagement or relative motion, not only absence of overlap. Do not provide motion_outputs; the verifier derives it. If a requirement cannot be tested soundly, defer it with the precise blocker instead of attaching an unrelated check.
+
+For a numeric series ratio sourced from an explicit A:B requirement, quote that ratio verbatim and set source.ratio_objects to the two measured scene IDs in the requirement's A:B order, not the measurement order. The check divides the change in primary by the change in the single measurement selected by with. The verifier checks A/B or B/A against the threshold according to that order. Use the same geometric reference for both operands where the requirement compares their rotations in the same frame.
 
 For one-time shape or assembly identity, select a representative state that exposes the components. Do not require identification in every pose unless the requirement asks for that coverage. If a judgment explicitly compares multiple states, set scope to series and select the necessary state slots. A case check must be decidable from the measurements of that case alone. Apply the same rules to follow-up forms while preserving frozen acceptance semantics.
 

@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="180mm" height="63mm" viewBox="0 0 800 280" role="img" aria-labelledby="title desc">
+  <title id="title">CAD 整机验收流程</title>
+  <desc id="desc">输入勘察、计划审查、测量取证、验收报告四个模块。审查退回则修订，判定缺证则补测。</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L10 5L0 10Z" fill="#465762"/></marker>
+    <marker id="return" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L10 5L0 10Z" fill="#874b24"/></marker>
+    <style>
+      text{font-family:Arial,'Noto Sans CJK SC','Microsoft YaHei','PingFang SC',sans-serif;fill:#172632;text-anchor:middle}
+      .title{font-size:28px;font-weight:700;text-anchor:start}.module{font-size:30px;font-weight:700}
+      .role{font-size:19px;fill:#465762}.feedback{font-size:21px;fill:#874b24}
+      .forward,.back{fill:none;stroke-width:2.5}.forward{stroke:#465762;marker-end:url(#arrow)}.back{stroke:#874b24;marker-end:url(#return)}
+    </style>
+  </defs>
+  <rect width="800" height="280" fill="#fff"/>
+  <text class="title" x="20" y="39">CAD 整机验收流程</text>
+  <g stroke-width="1.5">
+    <rect x="20" y="111" width="160" height="94" rx="7" fill="#eaf3ec" stroke="#39684d"/>
+    <rect x="220" y="111" width="160" height="94" rx="7" fill="#e6f0f8" stroke="#28628a"/>
+    <rect x="420" y="111" width="160" height="94" rx="7" fill="#eaf3ec" stroke="#39684d"/>
+    <rect x="620" y="111" width="160" height="94" rx="7" fill="#edf1f3" stroke="#536672"/>
+  </g>
+  <g class="module">
+    <text x="100" y="155">输入勘察</text><text x="300" y="155">计划审查</text>
+    <text x="500" y="155">测量取证</text><text x="700" y="155">验收报告</text>
+  </g>
+  <g class="role">
+    <text x="100" y="184">执行器</text><text x="300" y="184">大模型</text>
+    <text x="500" y="184">执行器</text><text x="700" y="184">判定与汇总</text>
+  </g>
+  <path class="forward" d="M180 158H218 M380 158H418 M580 158H618"/>
+  <path class="back" d="M336 110V88H264V109"/>
+  <text class="feedback" x="300" y="77">退回修订</text>
+  <path class="back" d="M700 206V235H500V207"/>
+  <text class="feedback" x="600" y="262">缺证补测</text>
+</svg>

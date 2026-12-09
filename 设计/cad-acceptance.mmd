@@ -1,0 +1,13 @@
+%%{init: {"theme":"base","themeVariables":{"fontSize":"24px"},"flowchart":{"htmlLabels":false}}}%%
+flowchart LR
+    A[输入勘察] --> B[计划审查]
+    B --> C[测量取证]
+    C --> D[验收报告]
+    B -->|退回修订| B
+    D -->|缺证补测| C
+    classDef neutral fill:#edf1f3,stroke:#536672,color:#172632;
+    classDef model fill:#e6f0f8,stroke:#28628a,color:#172632;
+    classDef executor fill:#eaf3ec,stroke:#39684d,color:#172632;
+    class D neutral;
+    class B model;
+    class A,C executor;

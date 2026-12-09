@@ -1,7 +1,10 @@
 {
   "blender": "/mnt/yangzhengwen/blender-4.4.3/blender",
-  "worker_timeout": 600,
-  "batch_primary_measurements": true,
+  "worker_timeout": 1200,
+  "batch_primary_measurements": false,
+  "blender_per_experiment": true,
+  "acceptance_contracts": true,
+  "evidence_design_review": true,
   "experiment_parallelism": 3,
   "revision_parallelism": 3,
   "automatic_motion_interference": true,

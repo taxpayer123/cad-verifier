@@ -50,6 +50,271 @@ def freeze_for_test(plan, reqs):
 
 
 class VerifierTests(unittest.TestCase):
+    def test_triage_results_omit_geometry_payload_but_keep_decisions(self):
+        source = [{'id': 'R1', 'verdict': 'INCONCLUSIVE', 'purpose': 'purpose',
+                   'bindings': [{'mesh': [0] * 10000}], 'coverage': 'sampled',
+                   'cases': [{'case': {'id': 's1'}, 'checkpoint': 's1/checkpoint.json',
+                              'execution_status': 'ok', 'images': {'m1': 'large.png'},
+                              'decisions': [{'criterion': {'id': 'c1'}, 'verdict': 'INCONCLUSIVE',
+                                             'reason': 'Need more evidence'}]}],
+                   'series_decisions': [], 'coverage_gap': None}]
+        compact = v.triage_results(source)
+        self.assertEqual(compact[0]['cases'][0]['decisions'][0]['reason'], 'Need more evidence')
+        self.assertNotIn('bindings', compact[0])
+        self.assertNotIn('images', compact[0]['cases'][0])
+        self.assertLess(len(json.dumps(compact)), 1000)
+        self.assertEqual(len(source[0]['bindings'][0]['mesh']), 10000)
+
+    def test_templates_compile_without_losing_capability_layers(self):
+        section = v.compile_experiment_form({
+            'template': 'section_group', 'requirement': 'r', 'frame': 1,
+            'parts': ['Cube'], 'plane': {'point': [0, 0, 0], 'normal': [0, 0, 1], 'tolerance': 1e-6},
+            'bindings': [{'object': 'Cube', 'feature': 'solid', 'evidence': 'survey', 'uncertainty': 'none'}],
+            'description': 'Inspect section', 'states': [{'frame': 1}],
+        }, 'r')
+        self.assertEqual(section['steps'][0]['kind'], 'section_contours')
+        self.assertEqual(v.CAPABILITY_LAYERS[0], 'topology_validity')
+
+    def test_joint_template_preserves_roles_through_form_compiler(self):
+        form = {'template': 'joint_round_trip', 'requirement': 'r', 'frame': 1,
+                'moving': 'Cube', 'reference': 'Reference', 'axis': 2,
+                'drive': {'object': 'Drive', 'property': 'travel'},
+                'start': 0, 'end': 45, 'max_gap': 1, 'pairs': [],
+                'bindings': [{'object': x, 'feature': 'part', 'evidence': 'survey', 'uncertainty': 'none'}
+                             for x in ('Cube', 'Reference', 'Drive')],
+                'description': 'Round trip', 'contract_checks': ['o1']}
+        exp = v.compile_experiment_form(form, 'r')
+        self.assertEqual(exp['template'], 'joint_round_trip')
+        self.assertEqual(exp['motion_roles']['input'], 'Drive')
+        self.assertEqual(exp['motion_roles']['outputs'], ['Cube'])
+
+    def test_driven_motion_is_lowered_to_executable_qualitative_criterion(self):
+        exp = make_plan()['experiments'][0]
+        exp['criteria'][0] = {'id': 'motion', 'step': 'dim', 'type': 'driven_motion',
+                              'description': 'Track the driven output'}
+        v.normalize_criterion_types(exp)
+        self.assertEqual(exp['criteria'][0]['type'], 'qualitative')
+        self.assertEqual(exp['criteria'][0]['source_type'], 'driven_motion')
+
+    def test_scoped_merge_normalizes_type_and_preserves_existing_criterion_fields(self):
+        previous = make_plan()
+        previous['experiments'][0]['criteria'][0]['contract_checks'] = ['o1']
+        revised = {'experiments': [{
+            'id': 'replacement', 'requirement': 'width',
+            'criteria': [{'id': 'size', 'type': 'driven_motion', 'description': 'revised'}],
+            'steps': previous['experiments'][0]['steps'],
+            'cases': previous['experiments'][0]['cases'],
+            'domain': 'geometry', 'coverage': 'sampled', 'purpose': 'Measure width',
+            'initialization': 'Fresh scene at frame 1', 'applicability': 'Default cube',
+            'bindings': previous['experiments'][0]['bindings']}], 'deferred': []}
+        merged = v.merge_scoped_plan(previous, revised, {'width'})
+        criterion = merged['experiments'][0]['criteria'][0]
+        self.assertEqual(criterion['type'], 'qualitative')
+        self.assertEqual(criterion['contract_checks'], ['o1'])
+        self.assertEqual(criterion['description'], 'revised')
+
+    def test_wrapped_schedule_normalized_in_discovery_plan_and_followup(self):
+        states = [{'frame': 1}, {'frame': 2}]
+        measurement = {'action': 'pose', 'objects': ['Cube']}
+        probe = {'schedule': {'states': states}, 'measurements': [measurement]}
+        discovery = v.compile_experiment_reply('plan', {'probe_forms': [probe]}, {'planning_stage': 'discovery'})
+        self.assertEqual([p['case']['frame'] for p in discovery['probes']], [1, 2])
+        form = {**probe, 'domain': 'geometry', 'coverage': 'sampled', 'purpose': 'Inspect',
+                'initialization': 'Fresh', 'applicability': 'Cube',
+                'checks': [{'primary': 1, 'type': 'qualitative', 'description': 'Inspect pose'}]}
+        plan = v.compile_experiment_reply('plan', {'experiment_forms': [{**form, 'requirement': 'width'}],
+                                                  'deferred': []}, {'planning_stage': 'batch'})
+        followup = v.compile_experiment_reply('followup', {'experiment_form': form},
+                                             {'mode': 'deferred', 'requirement': {'id': 'width'}})
+        self.assertEqual(plan['plan']['experiments'][0]['cases'], followup['experiment']['cases'])
+        with self.assertRaisesRegex(ValueError, 'conflicting'):
+            v.compile_experiment_form({**form, 'states': [{'frame': 5}]}, 'width')
+
+    def test_multiple_deferred_gaps_for_one_requirement_are_preserved(self):
+        first, second = 'No registered solids for interference.', 'No second-cycle readback.'
+        normalized = v.normalize_deferred([
+            {'id': 'width', 'reason': first}, {'id': 'width', 'reason': second}])
+        self.assertEqual(normalized[0]['reasons'], [first, second])
+        plan = make_plan()
+        plan['deferred'] = normalized
+        compiled = v.compile_requirement_plans(plan, REQS, SURVEY, {})
+        self.assertIn('width', compiled)
+        self.assertEqual(v.requirement_plan(plan, 'width')['deferred'][0]['reasons'], [first, second])
+
+    def test_form_compiler_normalizes_duplicate_deferred_requirement_ids(self):
+        first, second = 'Volume interference evidence unavailable.', 'Cross-cycle evidence unavailable.'
+        result = v.compile_experiment_reply('plan', {'experiment_forms': [], 'deferred': [
+            {'id': 'width', 'reason': first}, {'id': 'width', 'reason': second}]},
+            {'planning_stage': 'batch'})
+        self.assertEqual(result['plan']['deferred'], [
+            {'id': 'width', 'reason': first, 'reasons': [first, second]}])
+
+    def test_contract_link_repair_only_changes_reference(self):
+        plan = make_plan()
+        draft = v.requirement_plan(plan, 'width')
+        contract = {'obligations': [{'id': 'o1', 'check': 'measurable', 'objects': ['Cube']}]}
+        before = copy.deepcopy(draft)
+        requests = []
+
+        def choose(payload):
+            requests.append(payload)
+            return {'replacement': 'width/size'}
+
+        v.repair_contract_links(draft, contract, {}, choose, lambda: None)
+        self.assertEqual(requests[0]['issue']['choose_contract_criterion'], ['width/size'])
+        before['experiments'][0]['criteria'][0]['contract_checks'] = ['o1']
+        self.assertEqual(draft, before)
+
+    def test_semantic_contract_requires_explicit_criterion_link(self):
+        draft = v.requirement_plan(make_plan(), 'width')
+        contract = {'obligations': [{'id': 'o1', 'check': 'semantic', 'objects': ['Cube']}]}
+        with self.assertRaisesRegex(ValueError, 'Unbound acceptance obligations'):
+            v.check_plan_contract(draft, contract, {})
+
+    def test_umbrella_array_contract_cannot_require_fixed_component_recipe(self):
+        requirement = {'id': 'R08', 'quote': '并以重复模块形成整齐阵列构成'}
+        obligation = {'id': 'o1', 'feature': '重复模块形成有序阵列',
+                      'counterexample': '模块不重复或排列不整齐',
+                      'method': '通过完整视图比较模块组成重复性与排列规律，按实际几何识别对应构件',
+                      'condition': '完整阵列可见', 'check': 'semantic', 'objects': []}
+        v.validate_contract_against_requirement({'obligations': [obligation]}, requirement)
+        obligation['method'] = '比较每个模块的内外伞骨、撑杆及折叠连杆组成'
+        with self.assertRaisesRegex(ValueError, 'must not make named component types mandatory'):
+            v.validate_contract_against_requirement({'obligations': [obligation]}, requirement)
+        obligation['method'] += '，这些仅为候选示例'
+        v.validate_contract_against_requirement({'obligations': [obligation]}, requirement)
+
+    def test_measurable_contract_combines_linked_targets_but_still_requires_coverage(self):
+        draft = v.requirement_plan(make_plan(), 'width')
+        exp = draft['experiments'][0]
+        exp['criteria'][0]['contract_checks'] = ['o1']
+        contract = {'obligations': [{'id': 'o1', 'check': 'measurable', 'objects': ['Cube', 'Another']}]}
+        with self.assertRaisesRegex(ValueError, 'Another'):
+            v.check_plan_contract(draft, contract, {})
+        exp['steps'].append(dict(exp['steps'][0], id='another', objects=['Another']))
+        exp['criteria'].append(dict(exp['criteria'][0], id='size2', step='another'))
+        v.check_plan_contract(draft, contract, {})
+
+    def test_coupling_contract_aggregates_measurements_within_linked_experiment(self):
+        draft = v.requirement_plan(make_plan(), 'width')
+        exp = draft['experiments'][0]
+        exp['criteria'][0]['contract_checks'] = ['o1']
+        exp['steps'].append({'id': 'another', 'kind': 'pose', 'objects': ['Another']})
+        exp['bindings'].append({'object': 'Another', 'feature': 'frame joint',
+                                'evidence': 'survey', 'uncertainty': 'none'})
+        contract = {'obligations': [{'id': 'o1', 'check': 'coupling', 'objects': ['Cube', 'Another'],
+            'feature': 'Both members move together', 'counterexample': 'One member remains still',
+            'method': 'Observe both in the same experiment', 'condition': 'Shared input'}]}
+        v.check_plan_contract(draft, contract, {})
+        exp['steps'].pop()
+        with self.assertRaisesRegex(ValueError, 'Another'):
+            v.check_plan_contract(draft, contract, {})
+
+    def test_coupling_contract_compiler_adds_missing_pose_slots(self):
+        draft = v.requirement_plan(make_plan(), 'width')
+        exp = draft['experiments'][0]
+        exp['criteria'][0]['contract_checks'] = ['o1']
+        exp['steps'][0]['objects'] = ['Cube']
+        contract = {'obligations': [{'id': 'o1', 'check': 'coupling', 'objects': ['Cube', 'Another'],
+            'feature': 'Both members respond to one input', 'counterexample': 'One is stationary',
+            'method': 'Sample both under one shared drive', 'condition': 'Same input'}]}
+        v.complete_coupling_observations(draft, contract)
+        slot = exp['criteria'][0]['additional_steps'][0]
+        self.assertEqual(next(s for s in exp['steps'] if s['id'] == slot),
+                         {'id': slot, 'kind': 'pose', 'objects': ['Another']})
+        self.assertIn('Another', [b['object'] for b in exp['bindings']])
+
+    def test_top_level_checks_bind_and_repair_only_primary(self):
+        check = {'type': 'qualitative', 'description': 'Compare the selected features'}
+        form = {'domain': 'geometry', 'coverage': 'sampled', 'purpose': 'Compare',
+                'initialization': 'Fresh scene', 'applicability': 'Cube', 'states': [{'frame': 1}],
+                'measurements': [{'action': 'pose', 'objects': ['Cube']},
+                                 {'action': 'view', 'objects': ['Cube']}], 'contract_checks': ['o1']}
+        explicit = v.compile_experiment_form(dict(form, checks=[dict(check, primary=2)]), 'width')
+        self.assertEqual(explicit['criteria'][0]['step'], 'm2')
+        legacy = v.compile_experiment_form(dict(form, checks=[dict(check, **{'with': [2]})]), 'width')
+        self.assertEqual(legacy['criteria'][0], {**check, 'id': 'c1', 'step': 'm1',
+                                                'additional_steps': ['m2'], 'contract_checks': ['o1']})
+        ambiguous = v.compile_experiment_form(dict(form, checks=[check]), 'width')
+        before = copy.deepcopy(ambiguous)
+        requests = []
+
+        def choose(payload):
+            requests.append(payload)
+            return {'replacement': 2}
+
+        v.bind_primary_measurements(ambiguous, ['experiments', 0], choose, lambda: None)
+        self.assertEqual(requests[0]['issue']['choose_primary_slot'], [1, 2])
+        before['criteria'][0]['step'] = 'm2'
+        self.assertEqual(ambiguous, before)
+
+    def test_acceptance_contract_rejects_relative_only_motion_and_stationary_output(self):
+        plan = make_plan()
+        exp = plan['experiments'][0]
+        exp['steps'][0] = {'id': 'dim', 'kind': 'translation', 'objects': ['Cube', 'Reference'], 'axis': 0}
+        exp['criteria'][0].update(scope='series', contract_checks=['o1'])
+        exp['cases'] = [{'id': f's{i}', 'inputs': [{**X, 'value': i}]} for i in (0, 1)]
+        contract = {'obligations': [{'id': 'o1', 'check': 'driven_motion', 'objects': ['Cube']}]}
+        manifest = {'width': {'cases': exp['cases']}}
+        fragment = v.requirement_plan(plan, 'width')
+        with self.assertRaisesRegex(ValueError, 'relative equality'):
+            v.check_plan_contract(fragment, contract, manifest)
+        exp['steps'][0]['objects'] = ['Cube']
+        v.check_plan_contract(fragment, contract, manifest)
+        self.assertEqual(exp['criteria'][0]['motion_outputs'], ['Cube'])
+        rows = [{'case': c, 'observed_inputs': [{'command': c['inputs'][0], 'evaluated_value': i}],
+                 'measurements': {'dim': {'value': 0}}} for i, c in enumerate(exp['cases'])]
+        self.assertEqual(v.check_motion_counterexample(rows, {'Cube': ['dim']})[0], 'FAIL')
+        rows[1]['measurements']['dim']['value'] = 1
+        self.assertIsNone(v.check_motion_counterexample(rows, {'Cube': ['dim']}))
+        rows[1]['observed_inputs'][0]['evaluated_value'] = 0
+        self.assertEqual(v.check_motion_counterexample(rows, {'Cube': ['dim']})[0], 'INCONCLUSIVE')
+
+    def test_directed_ratio_uses_measured_operand_order(self):
+        source = {'quote': '2:1', 'ratio_objects': ['input', 'output']}
+        self.assertEqual(v.directed_ratio_source(source, 'input', 'output'), 2)
+        self.assertEqual(v.directed_ratio_source(source, 'output', 'input'), .5)
+        with self.assertRaisesRegex(ValueError, 'ratio_objects'):
+            v.directed_ratio_source(source, 'input', 'unrelated')
+        with self.assertRaisesRegex(ValueError, 'positive'):
+            v.directed_ratio_source(dict(source, quote='2:0'), 'input', 'output')
+
+    def test_discovery_retains_valid_samples_and_section_operands(self):
+        reply = {'probe_forms': [{'states': [{}], 'sequence': []}, {
+            'states': [{'frame': 1, 'measurements': [1, 2]}, {'frame': 2}],
+            'measurements': [
+                {'action': 'section_contours', 'objects': ['Cube', 'missing'], 'parameters': {
+                    'plane': {'point': [0, 0, 0], 'normal': [0, 0, 1]}, 'tolerance': 1e-6}},
+                {'action': 'pose', 'objects': ['Cube'], 'parameters': None},
+            ]}]}
+        answer = v.compile_experiment_reply('plan', reply, {'planning_stage': 'discovery'})
+        pending, gaps = v.prepare_discovery_probes(answer, {'objects': {'Cube': {'type': 'MESH'}}}, 1)
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]['case']['measurements'], ['m1'])
+        self.assertEqual(pending[0]['steps'][0]['objects'], ['Cube'])
+        self.assertEqual(pending[0]['steps'][0]['plane']['tolerance'], 1e-6)
+        self.assertEqual(len(gaps), 6)
+        self.assertTrue(any('budget' in item['reason'] for item in gaps))
+
+    def test_missing_optional_discovery_envelope_is_a_gap(self):
+        answer = v.compile_experiment_reply('plan', {'experiment_forms': []}, {'planning_stage': 'discovery'})
+        pending, gaps = v.prepare_discovery_probes(answer, SURVEY, 4)
+        self.assertEqual(pending, [])
+        self.assertEqual(gaps, [{'reason': 'Expected probe_forms array'}])
+
+    def test_measurement_form_defaults_empty_parameters_without_guessing_required_fields(self):
+        form = {'states': [{'frame': 1}], 'measurements': [
+            {'action': 'pose', 'objects': ['Cube']},
+            {'action': 'dimension', 'objects': ['Cube']},
+        ]}
+        probe = v.compile_experiment_form(form, probe=True)
+        v.validate_step(probe['steps'][0], SURVEY)
+        with self.assertRaisesRegex(KeyError, 'axis'):
+            v.validate_step(probe['steps'][1], SURVEY)
+        form['measurements'][0]['parameters'] = None
+        with self.assertRaisesRegex(ValueError, 'slot 1'):
+            v.compile_experiment_form(form, probe=True)
+
     def test_forms_compile_cross_references_and_defer_axis_cycle(self):
         form = {'domain': 'geometry', 'coverage': 'sampled', 'purpose': 'Measure a relation',
                 'initialization': 'Fresh scene', 'applicability': 'Cube', 'states': [{'frame': 1}],
@@ -89,6 +354,30 @@ class VerifierTests(unittest.TestCase):
         self.assertEqual([c['id'] for c in cases], [f'motion-{i:03d}' for i in range(1, 6)])
         self.assertTrue(all(c['measurements'] == ['pose', 'pair', 'physical_angle'] for c in cases))
 
+    def test_full_travel_keeps_explicit_criterion_subsets(self):
+        exp = {'coverage': 'sampled_full_travel',
+               'steps': [{'id': 'rotation', 'kind': 'rotation', 'objects': ['Cube']},
+                         {'id': 'interference', 'kind': 'interference', 'objects': ['Cube', 'Cube2']}],
+               'criteria': [
+                   {'id': 'first_interval', 'step': 'rotation', 'scope': 'series',
+                    'type': 'qualitative', 'description': 'Check the first interval', 'samples': ['s2-001', 's2-002']},
+                   {'id': 'representative_poses', 'step': 'rotation', 'scope': 'series',
+                    'type': 'qualitative', 'description': 'Inspect representative poses',
+                    'samples': ['s2-001', 's2-019', 's2-037', 's2-055', 's2-073']},
+                   {'id': 'full_stroke', 'step': 'rotation', 'scope': 'series',
+                    'type': 'qualitative', 'description': 'Check the complete stroke',
+                    'samples': ['s2-001', 's2-002'], 'stroke_check': {
+                        'start': 0, 'end': 6.28, 'max_gap': 0.2, 'unit': 'rad'}},
+                   {'id': 'pair_check', 'step': 'interference', 'type': 'numeric',
+                    'description': 'Check interference at every pose', 'unit': 'ratio',
+                    'operator': '<=', 'threshold': 0, 'samples': ['s2-001', 's2-073']}],
+               'cases': [{'id': f's2-{i:03d}', 'frame': i, 'measurements': ['rotation', 'interference']}
+                         for i in range(1, 74)]}
+        v.compile_pair_criteria(exp)
+        self.assertEqual(exp['criteria'][0]['samples'], ['s2-001', 's2-002'])
+        self.assertEqual(exp['criteria'][1]['samples'], ['s2-001', 's2-019', 's2-037', 's2-055', 's2-073'])
+        self.assertEqual(exp['criteria'][3]['samples'], ['s2-001', 's2-073'])
+
     def test_actual_stroke_rejects_large_measured_gap(self):
         axis = {'object': 'Drive', 'channel': 'property', 'property': 'travel'}
         spec = {'start': 0, 'end': 2, 'max_gap': 1, 'unit': 'rad'}
@@ -107,6 +396,32 @@ class VerifierTests(unittest.TestCase):
         compact = v.compact_model_evidence([row] * 10 + [{'status': 'done'}], representative=True)
         self.assertEqual(sum('contours' in item.get('section', {}) for item in compact), 3)
         self.assertEqual(len(row['section']['contours'][0]['points_2d_m']), 200)
+
+    def test_compact_automatic_interference_to_deterministic_statistics(self):
+        pairs = {
+            'auto-1': {'status': 'ok', 'backend': 'cad_solid', 'value': 0.0, 'objects': ['A', 'B']},
+            'auto-2': {'status': 'ok', 'backend': 'cad_solid', 'value': 0.02, 'objects': ['A', 'C']},
+            'auto-3': {'status': 'error', 'backend': 'blender_mesh', 'objects': ['A', 'D'],
+                       'reason': 'Invalid solid. Command [long subprocess command and path details]'},
+            'auto-4': {'status': 'timeout', 'backend': 'cad_solid', 'objects': ['B', 'D'],
+                       'reason': 'CAD sample timed out'},
+        }
+        pairs.update({f'auto-{i}': dict(pairs['auto-3'], reason='Invalid solid. Command [' + 'x' * 1200 + ']')
+                      for i in range(5, 505)})
+        raw = {'changed_pairs': len(pairs), 'unmatched_objects': ['A'], 'pairs': pairs}
+        source = {'data': {'automatic_interference': raw}}
+        compact = v.compact_model_evidence(source)
+        summary = compact['data']['automatic_interference']
+        self.assertEqual(summary['pair_count'], len(pairs))
+        self.assertEqual(summary['measured_numeric_count'], 2)
+        self.assertEqual(summary['positive_interference_count'], 1)
+        self.assertEqual(summary['unavailable_count'], len(pairs) - 2)
+        self.assertEqual(summary['status_counts'], {'ok': 2, 'error': 501, 'timeout': 1})
+        self.assertTrue(all('Command [' not in reason for reason in summary['unavailable_reason_counts']))
+        self.assertNotIn('pairs', summary)
+        self.assertLess(len(json.dumps(compact)), 5000)
+        self.assertGreater(len(json.dumps(source)), 600000)
+        self.assertEqual(len(raw['pairs']), len(pairs))
 
     def test_range_tolerance_uses_full_span(self):
         for value, expected in ((-10.55, 'PASS'), (45.55, 'PASS'), (-10.551, 'FAIL'), (45.551, 'FAIL')):
@@ -262,6 +577,38 @@ class VerifierTests(unittest.TestCase):
         self.assertEqual(len(requests), 1)
         self.assertIn('view/image: auto_view has no target entities', requests[0]['issue']['reason'])
         v.validate_plan(plan, REQS, SURVEY, {})
+
+    def test_qualitative_sections_keep_all_operands_and_sample_references(self):
+        survey = {'objects': {name: {'type': 'MESH'} for name in ('A', 'B')}}
+        exp = {'steps': [{'id': 'm1', 'kind': 'section_contours', 'objects': ['A', 'B'],
+                          'plane': {'point': [0, 0, 0], 'normal': [0, 0, 1]}, 'tolerance': 0.001}],
+               'cases': [{'id': 's1', 'measurements': ['m1']}],
+               'criteria': [{'id': 'c1', 'step': 'm1', 'type': 'qualitative'}]}
+        self.assertTrue(v.expand_qualitative_sections(exp, survey))
+        self.assertFalse(v.expand_qualitative_sections(exp, survey))
+        self.assertEqual([s['objects'] for s in exp['steps']], [['A'], ['B']])
+        self.assertEqual(exp['criteria'][0]['additional_steps'], ['m1-section-2'])
+        self.assertEqual(exp['cases'][0]['measurements'], ['m1', 'm1-section-2'])
+        for step in exp['steps']:
+            self.assertEqual(step['plane']['tolerance'], 0.001)
+            v.validate_step(step, survey)
+
+    def test_requirement_repair_changes_only_failed_requirement(self):
+        plan = make_plan()
+        before = copy.deepcopy(plan['experiments'][1])
+        plan['experiments'][0]['criteria'][0]['samples'] = ['missing']
+        calls = []
+
+        def revise(req, draft, reason):
+            calls.append((req['id'], reason))
+            fixed = copy.deepcopy(draft)
+            del fixed['experiments'][0]['criteria'][0]['samples']
+            return fixed
+
+        repaired = v.repair_requirement_plans(plan, REQS, SURVEY, {}, revise, lambda _: None)
+        self.assertEqual(len(calls), 1)
+        self.assertIn('available', calls[0][1])
+        self.assertEqual(repaired['experiments'][1], before)
 
     def test_legacy_measurement_audit_key_is_reusable(self):
         legacy = 'measurement:R05:B001-004:vertical'
@@ -604,6 +951,21 @@ assert set(second['objects']) == {{'Cube', 'Reference'}} and 'clip' not in secon
                 self.assertEqual(run.worker('survey', {'mode': 'inspect'})['status'], 'ok')
                 self.assertEqual(attempt.call_count, 2)
             self.assertEqual((run.directory / 'survey/blender.timeout.log').read_bytes(), b'first attempt')
+
+    def test_experiment_worker_keeps_partial_samples_without_retrying(self):
+        with tempfile.TemporaryDirectory() as root:
+            run = v.Run(Path(root), Path('fixture.blend'), {'blender': 'blender', 'worker_timeout': 600})
+
+            def blender(command, **kwargs):
+                self.assertEqual(kwargs['timeout'], 600)
+                v.write(Path(command[-1]).with_name('s1.json'), {'status': 'ok'})
+                raise subprocess.TimeoutExpired(command, 600)
+
+            label = 'experiment-workers/width/fixture'
+            with patch.object(v.subprocess, 'run', side_effect=blender) as attempt:
+                self.assertEqual(run.worker(label, {'mode': 'cases', 'cases': []})['status'], 'timeout')
+                attempt.assert_called_once()
+            self.assertEqual(v.read(run.directory / label / 's1.json'), {'status': 'ok'})
 
     def test_large_plan_resumes_completed_batches_then_audits_full_manifest(self):
         with tempfile.TemporaryDirectory() as root:
@@ -1177,6 +1539,8 @@ assert set(second['objects']) == {{'Cube', 'Reference'}} and 'clip' not in secon
                 body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
                 text = body['instructions']
                 data = json.loads(body['input'][0]['content'][0]['text'].split('\n', 1)[1])
+                if text.startswith('Independently audit the proposed minimum evidence'):
+                    data['_phase'] = 'evidence_audit'
                 calls.append(data)
                 if text.startswith('You extract'):
                     answer = {'requirements': REQS}
@@ -1184,12 +1548,26 @@ assert set(second['objects']) == {{'Cube', 'Reference'}} and 'clip' not in secon
                     answer = {'decisions': [{'id': row['id'], 'action': 'keep'} for row in data['requirements']]}
                 elif 'preflight_catalog' in data:
                     answer = VerifierTests.checklist(data)
+                elif text.startswith('Before designing experiments'):
+                    answer = {'contracts': [{'id': req['id'], 'obligations': [{
+                        'id': 'o1', 'check': 'semantic', 'objects': ['Cube'], 'feature': req['question'],
+                        'counterexample': 'Requirement not met', 'method': 'Inspect the measured result',
+                        'condition': 'Use the evaluated fixture'}]} for req in data['requirements']]}
+                elif text.startswith('Independently audit the proposed minimum evidence'):
+                    contract = data['acceptance_contract']
+                    answer = {'requirement': data['requirement']['id'], 'approved': True, 'issues': [],
+                              'obligations': [{'id': row['id'], 'adequate': True,
+                                  'positive_observation': 'Required feature is present',
+                                  'counterexample_observation': 'Required feature is absent',
+                                  'reason': 'Directly distinguishes the stated counterexample'}
+                                  for row in contract['obligations']]}
                 elif 'remaining_probes' in data:
                     if data['remaining_probes'] == 4:
                         answer = {'probe_forms': [{'sequence': [
                             {'op': 'reset', 'frame': 1},
                             {'op': 'sweep', 'axes': [{**X, 'values': [0, 1]}]}],
-                            'measurements': [{'action': 'pose', 'objects': ['Cube'], 'parameters': {}}]}]}
+                            'measurements': [{'action': 'pose', 'objects': ['Cube'], 'parameters': {}},
+                                             {'action': 'pose', 'objects': ['Unknown probe part']}]}]}
                     else:
                         plan = make_plan()
                         exp = plan['experiments'][0]
@@ -1207,6 +1585,7 @@ assert set(second['objects']) == {{'Cube', 'Reference'}} and 'clip' not in secon
                             if 'cases' in form:
                                 form['states'] = [{'frame': case['frame']} for case in form.pop('cases')]
                             checks = form.pop('criteria')
+                            checks[0]['contract_checks'] = ['o1']
                             form['measurements'] = [
                                 {'action': step['kind'], 'objects': step['objects'],
                                  'parameters': {k: val for k, val in step.items() if k not in ('id', 'kind', 'objects')},
@@ -1260,6 +1639,9 @@ assert set(second['objects']) == {{'Cube', 'Reference'}} and 'clip' not in secon
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
                 cli()
+                evidence_reviews = [call for call in calls if call.get('_phase') == 'evidence_audit']
+                self.assertEqual(len(evidence_reviews), 2)
+                calls[:] = [call for call in calls if call.get('_phase') != 'evidence_audit']
                 timing = v.read(next((out / 'model').glob('*.timing.json')))
                 self.assertEqual(timing['outcome'], 'received')
                 self.assertLessEqual(timing['response_headers_seconds'], timing['response_body_complete_seconds'])
@@ -1268,9 +1650,11 @@ assert set(second['objects']) == {{'Cube', 'Reference'}} and 'clip' not in secon
                 self.assertEqual(geometry['mesh_count'], 1)
                 self.assertEqual(geometry['status'], 'MEASURED')
                 self.assertTrue((out / geometry['evidence']).is_file())
-                self.assertEqual(len(calls), 11)
+                self.assertEqual(len(calls), 12)
                 self.assertIn('excluded_categories', calls[1])
                 calls.pop(1)
+                self.assertEqual(calls[3]['requirements'], REQS)
+                calls.pop(3)
                 report = v.read(out / 'report.json')
                 decision = report['requirements'][0]['experiments'][0]['cases'][0]['decisions'][1]
                 self.assertEqual(decision['original_decision']['verdict'], 'INCONCLUSIVE')
@@ -1278,6 +1662,8 @@ assert set(second['objects']) == {{'Cube', 'Reference'}} and 'clip' not in secon
                 self.assertTrue((out / decision['supplemental_checkpoints'][0]).is_file())
                 self.assertEqual(sum('supplemental_evidence' in call for call in calls), 1)
                 self.assertEqual(calls[3]['remaining_probes'], 0)
+                self.assertEqual(calls[3]['discovery_gaps']['count'], 1)
+                self.assertEqual(v.read(out / 'discovery-audit.json')['scheduled_samples'], 2)
                 self.assertEqual([x['case']['id'] for x in calls[3]['preflight'].values()],
                                  ['overview', 's2-001', 's2-002'])
                 manifests = v.read(out / 'acceptance-plan.json')['compiled_cases']

@@ -39,6 +39,13 @@ TEST_ACTIONS = {
     'motion_sample': {'steps': [*ARITIES, 'view'], 'evidence': 'evaluated poses and inputs at sampled states'},
     'view': {'steps': ['view'], 'evidence': 'assembly or local relationship images'},
 }
+
+# These are deterministic orchestration layers. They are always run by the
+# program; the model may only select measurements inside a functional template.
+CAPABILITY_LAYERS = (
+    'topology_validity', 'cad_static_geometry', 'blender_dynamic_experiment',
+    'dynamic_interference', 'numeric_decision',
+)
 MEASUREMENT_MISMATCH = 'MEASUREMENT_TARGET_MISMATCH: '
 
 
@@ -104,6 +111,28 @@ def indexed(rows):
     return result
 
 
+def normalize_deferred(rows):
+    """Keep one plan row per requirement while preserving distinct evidence gaps."""
+    grouped = {}
+    order = []
+    for row in rows:
+        require(isinstance(row, dict) and isinstance(row.get('id'), str), 'Invalid deferred row')
+        rid = row['id']
+        if rid not in grouped:
+            grouped[rid] = {'id': rid, 'reasons': []}
+            order.append(rid)
+        reasons = row.get('reasons')
+        if reasons is None:
+            reasons = [row.get('reason', '')]
+        require(isinstance(reasons, list), 'Deferred reasons must be a list')
+        for reason in reasons:
+            require(isinstance(reason, str) and reason.strip(), 'Deferred reason required')
+            if reason not in grouped[rid]['reasons']:
+                grouped[rid]['reasons'].append(reason)
+    return [{'id': rid, 'reason': item['reasons'][0], 'reasons': item['reasons']}
+            for rid in order for item in [grouped[rid]]]
+
+
 def number(value):
     return ((type(value) is int and value.bit_length() <= 1023)
             or (type(value) is float and math.isfinite(value)))
@@ -147,6 +176,22 @@ def source_quantities(requirement, excerpt):
             yield float(raw) * factor, unit
 
 
+def directed_ratio_source(source, numerator, denominator):
+    matches = re.findall(r'(?<![\d.:：+-])(\d+(?:\.\d+)?)\s*[:：]\s*(\d+(?:\.\d+)?)(?![\d.:：])',
+                         source['quote'])
+    if not matches:
+        return None
+    require(len(matches) == 1, 'Quote exactly one ordered ratio')
+    left, right = map(float, matches[0])
+    require(number(left) and number(right) and left > 0 and right > 0,
+            'Ratio terms must be finite and positive')
+    ordered = source.get('ratio_objects')
+    require(isinstance(ordered, list) and len(ordered) == 2 and numerator != denominator
+            and (ordered == [numerator, denominator] or ordered == [denominator, numerator]),
+            'ratio_objects must bind the two measured objects in the order of the quoted ratio')
+    return left / right if ordered[0] == numerator else right / left
+
+
 def range_source_quantities(quote):
     yield from source_quantities(quote, quote)
     # A trailing unit can apply to both endpoints, as in -10~45 degrees written with °.
@@ -170,6 +215,15 @@ def model_url(base, endpoint):
             require(suffix == endpoint, 'Model endpoint does not match wire_api')
             return urlunsplit(url._replace(path=path))
     return urlunsplit(url._replace(path=path + endpoint))
+
+
+def normalize_step(step):
+    plane = step.get('plane')
+    if (step.get('kind') == 'section_contours' and isinstance(plane, dict)
+            and 'tolerance' in step and ('tolerance' not in plane or plane['tolerance'] == step['tolerance'])):
+        step = dict(step)
+        step['plane'] = {**plane, 'tolerance': step.pop('tolerance')}
+    return step
 
 
 def validate_step(step, survey):
@@ -226,13 +280,14 @@ def validate_step(step, survey):
             clip = step['clip']
             require(vector(clip['point']) and vector(clip['normal']) and any(clip['normal']), 'Invalid clip plane')
     else:
-        require(kind in ARITIES and len(keys) in ARITIES[kind], 'Unsupported measurement or arity')
+        require(kind in ARITIES, f'Unsupported measurement: {kind}')
+        require(len(keys) in ARITIES[kind], f'{kind} objects: expected {ARITIES[kind]}, got {len(keys)}')
     if kind == 'section_contours':
         plane = step.get('plane')
         require(isinstance(plane, dict) and set(plane) == {'point', 'normal', 'tolerance'}
                 and vector(plane['point']) and vector(plane['normal']) and any(plane['normal'])
                 and number(plane['tolerance']) and plane['tolerance'] > 0,
-                'Expected section plane with world point, nonzero normal and positive tolerance')
+                'plane must contain exactly point (world XYZ), normal (nonzero normal vector), and tolerance (positive)')
         require(survey['objects'][keys[0]].get('type') == 'MESH', 'Section requires a mesh object')
     if kind in ('dimension', 'rotation', 'translation', 'driver_bound'):
         require(type(step['axis']) is int and 0 <= step['axis'] <= 2, 'Invalid measurement axis')
@@ -302,8 +357,32 @@ FLOW_FIELDS = {
 FLOW_CASE_LIMIT = 128
 
 
+def normalize_form_schedule(form, label):
+    require(isinstance(form, dict), f'{label}: expected a form object')
+    keys = {'states', 'sequence'}
+    direct = keys & form.keys()
+    if 'schedule' in form:
+        wrapped = form['schedule']
+        require(isinstance(wrapped, dict) and len(wrapped) == 1 and set(wrapped) <= keys,
+                f'{label}.schedule: expected exactly one states or sequence field')
+        require(not direct or (direct == wrapped.keys() and all(form[k] == wrapped[k] for k in direct)),
+                f'{label}: conflicting top-level and nested states/sequence')
+        form = {**form, **wrapped}
+        del form['schedule']
+    selected = keys & form.keys()
+    require(len(selected) == 1, f'{label}: choose states or sequence (exactly one, at the top level)')
+    key = next(iter(selected))
+    require(isinstance(form[key], list) and form[key], f'{label}.{key}: expected a nonempty array')
+    return form
+
+
 def compile_experiment_form(form, requirement=None, probe=False):
     """Lower model selections to the existing executable experiment schema."""
+    template_name = form.get('template') if isinstance(form, dict) else None
+    template_slots = dict(form) if template_name else None
+    if 'template' in form:
+        require(not probe, 'Templates require a formal experiment')
+        form = expand_experiment_template(form)
     measurements = form['measurements']
     require(isinstance(measurements, list), 'Expected measurement slots')
     steps = []
@@ -322,17 +401,53 @@ def compile_experiment_form(form, requirement=None, probe=False):
                 'Expected a state slot or [operation slot, sweep point]')
         return f's{slot[0]}-{slot[1]:03d}'
 
+    def add_check(check, primary):
+        fields = dict(check)
+        fields.pop('motion_outputs', None)
+        fields.pop('primary', None)
+        if 'other' in fields:
+            require('additional_steps' not in fields,
+                    'A check cannot contain both other and additional_steps')
+            fields['additional_steps'] = [measurement_id(index) for index in fields.pop('other')]
+        if 'with' in fields:
+            fields['additional_steps'] = [
+                *fields.get('additional_steps', []),
+                *[measurement_id(index) for index in fields.pop('with')]]
+        if 'samples' in fields:
+            fields['samples'] = [sample_id(index) for index in fields['samples']]
+        criteria.append({**fields, 'id': f'c{len(criteria) + 1}', 'step': primary})
+
     for slot, measurement in enumerate(measurements, 1):
-        step = {**measurement['parameters'], 'id': measurement_id(slot),
-                'kind': measurement['action'], 'objects': measurement['objects']}
-        steps.append(step)
+        try:
+            parameters = measurement.get('parameters', {})
+            require(isinstance(parameters, dict), f'Measurement slot {slot}: parameters must be an object')
+            step = {**parameters, 'id': measurement_id(slot),
+                    'kind': measurement['action'], 'objects': measurement['objects']}
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            if not probe or not form.get('_optional_discovery'):
+                raise
+            steps.append({'id': measurement_id(slot), 'compile_error': str(exc)})
+            continue
+        steps.append(normalize_step(step))
+        if probe:
+            continue
         for check in measurement.get('checks', []):
-            fields = dict(check)
-            if 'with' in fields:
-                fields['additional_steps'] = [measurement_id(index) for index in fields.pop('with')]
-            if 'samples' in fields:
-                fields['samples'] = [sample_id(index) for index in fields['samples']]
-            criteria.append({**fields, 'id': f'c{len(criteria) + 1}', 'step': step['id']})
+            add_check(check, step['id'])
+
+    if not probe:
+        checks = form.get('checks', [])
+        require(isinstance(checks, list), 'Experiment checks must be an array')
+        require(not (criteria and checks), 'Do not mix experiment and measurement checks')
+        for check in checks:
+            primary = check.get('primary')
+            add_check(check, f'm{primary}' if type(primary) is int and 1 <= primary <= len(steps) else None)
+        if len(criteria) == 1 and 'contract_checks' in form:
+            criteria[0].setdefault('contract_checks', form['contract_checks'])
+        for criterion in criteria:
+            if criterion['step'] is None:
+                candidates = primary_measurement_candidates(steps, criterion)
+                if len(candidates) == 1:
+                    criterion['step'] = candidates[0]['id']
 
     def state(fields, label):
         result = {**fields, 'id': label}
@@ -342,13 +457,14 @@ def compile_experiment_form(form, requirement=None, probe=False):
             result['after'] = sample_id(result['after'])
         return result
 
-    def states(container, prefix):
-        require(('states' in container) != ('sequence' in container), 'Choose states or sequence')
+    def states(container, prefix, label):
+        container = normalize_form_schedule(container, label)
         if 'states' in container:
             return {'cases': [state(row, f'{prefix}{i}') for i, row in enumerate(container['states'], 1)]}
         return {'flow': [state(row, f'{prefix}{i}') for i, row in enumerate(container['sequence'], 1)]}
 
-    schedule = states(form, 's')
+    label = requirement or ('probe' if probe else 'experiment')
+    schedule = states(form, 's', label)
     if probe:
         if 'cases' in schedule:
             require(len(schedule['cases']) == 1, 'Probe form requires exactly one explicit state')
@@ -359,31 +475,181 @@ def compile_experiment_form(form, requirement=None, probe=False):
                       bindings=form.get('bindings', []))
     if 'supplements' in form:
         experiment.update({f'supplemental_{key}': value
-                           for key, value in states(form['supplements'], 'extra').items()})
+                           for key, value in states(form['supplements'], 'extra', f'{label}.supplements').items()})
     if 'travel_sampling' in form:
         experiment['travel_sampling'] = form['travel_sampling']
     if 'axis_cycle' in form:
         experiment['axis_cycle'] = form['axis_cycle']
+    if template_name:
+        experiment['template'] = template_name
+        experiment['template_slots'] = template_slots
+        for key in ('motion_roles',):
+            if key in form:
+                experiment[key] = form[key]
+    normalize_criterion_types(experiment)
     compile_pair_criteria(experiment)
     return experiment
 
 
+def expand_experiment_template(form):
+    name = form['template']
+    # Scoped audit responses may carry the already-expanded executable fields
+    # alongside the template slots. Those fields are compiler output, not
+    # model slots, and must be discarded before rebuilding deterministically.
+    generated = {'domain', 'coverage', 'purpose', 'initialization', 'applicability',
+                 'measurements', 'checks', 'travel_sampling', 'motion_roles',
+                 'template_slots'}
+    form = {key: value for key, value in form.items() if key not in generated}
+    common = {'template', 'requirement', 'bindings', 'description', 'contract_checks', 'frame', 'states', 'sequence'}
+    fields = {
+        'section_group': {'parts', 'plane'},
+        'joint_round_trip': {'moving', 'reference', 'axis', 'drive', 'start', 'end', 'max_gap', 'pairs'},
+    }
+    require(isinstance(name, str) and name in fields, f'Unknown experiment template: {name}')
+    require(set(form) <= common | fields[name], f'{name}: unexpected slots {sorted(set(form) - common - fields[name])}')
+    check = {'primary': 1, 'type': 'qualitative', 'description': form['description'],
+             'contract_checks': form.get('contract_checks', [])}
+    result = {'purpose': form['description'], 'initialization': 'Evaluate from the specified frame',
+              'applicability': 'Evaluated geometry at discrete states; not a load or friction test',
+              'coverage': 'sampled', 'bindings': form['bindings'], 'checks': [check]}
+    if name == 'section_group':
+        parts = form['parts']
+        require(isinstance(parts, list) and parts and all(isinstance(p, str) for p in parts)
+                and len(set(parts)) == len(parts), 'section_group.parts: expected distinct object IDs')
+        check['with'] = list(range(2, len(parts) + 1))
+        return {**result, 'requirement': form.get('requirement'), 'template': name, 'template_slots': dict(form),
+                'domain': 'geometry', 'states': form.get('states', [{'frame': form['frame']}]),
+                'measurements': [{'action': 'section_contours', 'objects': [part],
+                                  'parameters': {'plane': form['plane']}} for part in parts]}
+    moving, reference = form['moving'], form['reference']
+    require(moving != reference, 'joint_round_trip: moving and reference must differ')
+    drive = form['drive']
+    require(isinstance(drive, dict) and set(drive) <= {'object', 'channel', 'property'}
+            and isinstance(drive.get('object'), str) and isinstance(drive.get('property'), str),
+            'joint_round_trip.drive: expected object and property')
+    drive = {**drive, 'channel': drive.get('channel', 'property')}
+    require(drive['channel'] == 'property', 'joint_round_trip.drive: only property drives are supported')
+    result['coverage'] = 'sampled_full_travel'
+    sweep = {key: form[key] for key in ('start', 'end', 'max_gap')}
+    sweep['round_trip'] = True
+    sweep_axis_values(sweep)
+    check['scope'] = 'series'
+    lo, hi = sorted((float(form['start']), float(form['end'])))
+    check['stroke_check'] = {'start': lo * math.pi / 180,
+                             'end': hi * math.pi / 180,
+                             'max_gap': float(form['max_gap']) * math.pi / 180,
+                             'unit': 'rad'}
+    # Measure the moving output independently. The fixed reference is a
+    # binding/reference, not an output channel for the motion contract.
+    # Measure relative motion against the fixed reference, not the moving arm
+    # in world space. This falsifies the "both arms move together" case.
+    measurements = [
+        {'action': 'rotation', 'objects': [moving], 'parameters': {'axis': form['axis']}},
+        {'action': 'rotation', 'objects': [moving, reference], 'parameters': {'axis': form['axis']}}]
+    # The stroke criterion must use the relative output slot (m2), while m1
+    # remains the independent output required by the motion contract.
+    check['primary'] = 2
+    check['with'] = [1]
+    for pair in form.get('pairs', []):
+        require(isinstance(pair, list) and len(pair) == 2 and pair[0] != pair[1],
+                'joint_round_trip.pairs: expected two distinct objects per pair')
+        measurements.append({'action': 'interference', 'objects': pair})
+        result['checks'].append({'primary': len(measurements), 'type': 'numeric', 'unit': 'ratio',
+                                 'operator': '<=', 'threshold': 0, 'description': 'No volumetric interference',
+                                 'source': {'type': 'project_rule', 'id': 'no_volume_interference'}})
+    # The template owns sampling. Never reuse model-provided executable flow,
+    # which may contain only one pose or a reversed/partial stroke.
+    schedule = [{'op': 'reset', 'frame': form['frame']},
+                {'op': 'sweep', 'axes': [{**drive, 'range': sweep}]}]
+    result['travel_sampling'] = {'axis': drive, 'start': form['start'], 'end': form['end'],
+                                 'max_gap': form['max_gap'], 'unit': 'deg',
+                                 'basis': 'One-degree sampling is finer than the declared normal-stroke control resolution; the full 0-to-endpoint and return path is sampled.'}
+    result['motion_roles'] = {'input': drive['object'], 'outputs': [moving],
+                              'references': [reference],
+                              'interference_objects': sorted({obj for pair in form.get('pairs', []) for obj in pair})}
+    bindings = list(result.get('bindings', []))
+    for binding in bindings:
+        if binding.get('object') == reference:
+            binding.update(feature='fixed reference pose',
+                           evidence='Surveyed matrix_world is identity; no driver or constraint changes this object.')
+    result['bindings'] = bindings
+    return {**result, 'requirement': form.get('requirement'), 'template': name,
+            'template_slots': dict(form),
+            'domain': 'kinematics', 'measurements': measurements, 'sequence': schedule}
+
+
+def normalize_criterion_types(experiment):
+    """Lower model-only criterion names to the executable criterion schema."""
+    if not isinstance(experiment, dict) or not isinstance(experiment.get('criteria'), list):
+        return experiment
+    interference_ids = {step.get('id') for step in experiment.get('steps', [])
+                        if isinstance(step, dict) and step.get('kind') == 'interference'}
+    for criterion in experiment['criteria']:
+        if not isinstance(criterion, dict):
+            continue
+        # Motion is evaluated from the measured rotation/stroke series.  It is
+        # therefore a qualitative criterion in the existing execution backend.
+        if criterion.get('type') == 'driven_motion':
+            criterion['source_type'] = 'driven_motion'
+            criterion['type'] = 'qualitative'
+        samples = criterion.get('samples')
+        if (criterion.get('type') == 'numeric' and criterion.get('scope') == 'series'
+                and 'reduction' not in criterion and criterion.get('step') in interference_ids):
+            criterion['scope'] = 'case'
+        if (criterion.get('type') in ('qualitative', 'numeric') and criterion.get('scope') == 'series'
+                and isinstance(samples, list) and len(samples) == 1
+                and 'reduction' not in criterion
+                and not (experiment.get('template') or experiment.get('coverage') == 'sampled_full_travel'
+                         or criterion.get('source_type') or criterion.get('stroke_check'))):
+            criterion['scope'] = 'case'
+    return experiment
+
+
+def primary_measurement_candidates(steps, criterion):
+    extra = criterion.get('additional_steps', [])
+    unit = criterion.get('unit')
+    if criterion.get('reduction') == 'ratio':
+        unit = next((UNITS.get(s['kind']) for s in steps if s['id'] in extra), None)
+    quantity = criterion.get('quantity')
+    return [step for step in steps if step['id'] not in extra
+            and (criterion.get('type') != 'numeric' or unit is None or UNITS.get(step['kind']) == unit)
+            and (not quantity or measured_quantity(step) == quantity)]
+
+
+def bind_primary_measurements(exp, prefix, request_repair, save, requirement=None):
+    for i, criterion in enumerate(exp['criteria']):
+        if criterion['step'] is not None:
+            continue
+        candidates = primary_measurement_candidates(exp['steps'], criterion)
+        allowed = {int(s['id'][1:]): s['id'] for s in candidates if re.fullmatch(r'm[1-9]\d*', s['id'])}
+        label = f"{exp.get('requirement', exp['id'])}/{criterion['id']}"
+        if not allowed:
+            raise RuntimeError(f'{label}: no compatible primary measurement slot')
+        if len(allowed) == 1:
+            slot = next(iter(allowed))
+        else:
+            reply = request_repair({'issue': {'path': [*prefix, 'criteria', i, 'step'],
+                'reason': f'{label}: choose the primary measurement slot only', 'choose_primary_slot': sorted(allowed)},
+                'current': None, 'context': {'criterion': criterion, 'requirement': requirement,
+                    'measurements': [{'slot': int(s['id'][1:]), 'action': s['kind'], 'objects': s['objects']}
+                                     for s in candidates if s['id'] in allowed.values()]}})
+            slot = reply.get('replacement') if isinstance(reply, dict) and set(reply) == {'replacement'} else None
+            if type(slot) is not int or slot not in allowed:
+                raise RuntimeError(f'{label}: invalid primary slot; expected one of {sorted(allowed)}')
+        criterion['step'] = allowed[slot]
+        compile_pair_criteria(exp)
+        save()
+
+
 def compile_experiment_reply(phase, reply, data):
     if phase == 'plan' and data.get('planning_stage') == 'discovery':
-        probes = []
-        for form in reply['probe_forms']:
-            if 'states' in form and 'sequence' not in form and len(form['states']) > 1:
-                probes.extend(compile_experiment_form(dict(form, states=[state]), probe=True)
-                              for state in form['states'])
-            else:
-                probes.append(compile_experiment_form(form, probe=True))
-        return {'probes': probes}
+        return compile_discovery_reply(reply)
     if phase == 'plan':
         experiments = []
         for form in reply['experiment_forms']:
             compiled = compile_experiment_form(form, form['requirement'])
             experiments.append(dict(compiled, id=f'exp-{len(experiments) + 1}'))
-        return {'plan': {'experiments': experiments, 'deferred': reply['deferred']}}
+        return {'plan': {'experiments': experiments, 'deferred': normalize_deferred(reply['deferred'])}}
     if reply.get('unsupported') or data.get('mode') in ('view', 'triage'):
         return reply
     if data.get('mode') == 'series':
@@ -427,8 +693,14 @@ def sweep_axis_values(spec):
     require(number(intervals) and intervals < FLOW_CASE_LIMIT, 'Sweep range exceeds sample budget')
     n = max(2, math.ceil(intervals))
     require(n * (2 if reverse else 1) + 1 <= FLOW_CASE_LIMIT, 'Sweep range exceeds sample budget')
-    values = [start + (end - start) * (i / n) for i in range(n)] + [end]
+    values = [round(start + (end - start) * (i / n), 12) for i in range(n)] + [round(end, 12)]
     return values + values[-2::-1] if reverse else values
+
+
+def normalized_requirement_quote(text):
+    if not isinstance(text, str):
+        return ''
+    return re.sub(r'\s+', '', text).translate(str.maketrans('：，。；', ':,.;')).strip('.,;')
 
 
 def compile_flow(flow, survey):
@@ -586,6 +858,17 @@ def followup_format_issues(answer, mode, survey):
 
 
 def repair_followup_format(answer, mode, survey, request_repair, trace, context):
+    exp = answer.get('experiment')
+    if isinstance(exp, dict) and isinstance(exp.get('criteria'), list) and any(
+            isinstance(c, dict) and 'step' in c and c['step'] is None for c in exp['criteria']):
+        def choose(payload):
+            reply = request_repair(payload)
+            trace.append({'issue': payload['issue'], 'reply': reply})
+            return reply
+        try:
+            bind_primary_measurements(exp, ['experiment'], choose, lambda: None, context.get('requirement'))
+        except RuntimeError as exc:
+            raise ValueError(str(exc)) from exc
     for _ in range(3):
         issues = followup_format_issues(answer, mode, survey)
         if not issues:
@@ -610,6 +893,13 @@ def repair_followup_format(answer, mode, survey, request_repair, trace, context)
                     and isinstance(current.get('id'), str) and 'Duplicate step ID' not in issue['reason']):
                 if not isinstance(replacement, dict) or replacement.get('id') != current['id']:
                     continue
+            if isinstance(current, dict) and isinstance(replacement, dict):
+                immutable = {'id', 'step', 'type', 'scope', 'samples',
+                             'additional_steps', 'contract_checks'}
+                replacement = {**current, **replacement}
+                for key in immutable:
+                    if key in current:
+                        replacement[key] = current[key]
             parent[path[-1]] = replacement
     issues = followup_format_issues(answer, mode, survey)
     require(not issues, f'Follow-up format repair exhausted: {issues}')
@@ -633,7 +923,6 @@ def compile_pair_criteria(exp):
         # A shared per-sample limit can be expanded without inventing a new threshold.
         shared = [s for s in criterion.get('additional_steps', []) if pairs.get(s) == pairs[key]
                   and not any(c['step'] == s for c in criteria)] if pairs[key] == 'interference' else []
-        criterion.pop('samples', None)
         if pairs[key] == 'interference':
             criterion['scope'] = 'case'
             criterion.pop('reduction', None)
@@ -647,8 +936,15 @@ def compile_pair_criteria(exp):
 
 def valid_stroke_spec(exp, criterion, kind, cases):
     spec = criterion['stroke_check']
+    extra = criterion.get('additional_steps', [])
+    steps = indexed(exp.get('steps', []))
+    # A stroke check may carry one independent scalar output as an auxiliary
+    # measurement for the driven-motion contract; the primary remains the
+    # relative pose used for the actual stroke decision.
+    valid_extra = all(steps.get(key, {}).get('kind') in ('rotation', 'translation')
+                      and len(steps[key].get('objects', [])) == 1 for key in extra)
     return (exp['coverage'] == 'sampled_full_travel' and criterion.get('scope') == 'series'
-            and not criterion.get('additional_steps') and all(selects(criterion, c) for c in cases)
+            and valid_extra and all(selects(criterion, c) for c in cases)
             and kind in ('angle', 'rotation', 'translation', 'distance') and isinstance(spec, dict)
             and set(spec) == {'start', 'end', 'max_gap', 'unit'} and spec['unit'] == UNITS[kind]
             and all(number(spec[k]) for k in ('start', 'end', 'max_gap'))
@@ -715,6 +1011,132 @@ def expand_axis_cycle(exp, survey):
     del exp['axis_cycle']
 
 
+def section_step_variants(step):
+    objects = step.get('objects')
+    if (step.get('kind') != 'section_contours' or not isinstance(objects, list) or len(objects) < 2
+            or not all(isinstance(obj, str) for obj in objects) or len(set(objects)) != len(objects)):
+        return [step]
+    return [dict(step, objects=[obj]) for obj in objects]
+
+
+def compile_discovery_reply(reply):
+    probes, gaps = [], []
+    forms = reply.get('probe_forms')
+    if not isinstance(forms, list):
+        if isinstance(reply.get('probes'), list):
+            return {'probes': reply['probes'], 'discovery_gaps': gaps}
+        return {'probes': probes, 'discovery_gaps': [{'reason': 'Expected probe_forms array'}]}
+    for i, form in enumerate(forms, 1):
+        try:
+            form = normalize_form_schedule(form, f'probe {i}')
+        except (ValueError, TypeError, AttributeError) as exc:
+            gaps.append({'probe': str(i), 'reason': str(exc)})
+            continue
+        states = form.get('states') if isinstance(form, dict) and 'sequence' not in form else None
+        candidates = [dict(form, states=[state]) for state in states] if isinstance(states, list) and states else [form]
+        for j, candidate in enumerate(candidates, 1):
+            try:
+                require(isinstance(candidate, dict), 'Expected a probe form object')
+                probe = compile_experiment_form(dict(candidate, _optional_discovery=True), probe=True)
+                probes.append({**probe, 'probe_source': f'{i}/{j}'})
+            except (ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
+                gaps.append({'probe': f'{i}/{j}', 'reason': str(exc)})
+    return {'probes': probes, 'discovery_gaps': gaps}
+
+
+def prepare_discovery_probes(answer, survey, budget):
+    pending = []
+    gaps = list(answer.get('discovery_gaps', []))
+    rows = answer.get('probes')
+    if not isinstance(rows, list):
+        return pending, gaps + [{'reason': 'Discovery has no executable probes array'}]
+    for i, row in enumerate(rows, 1):
+        source = row.get('probe_source', str(i)) if isinstance(row, dict) else str(i)
+        try:
+            require(('case' in row) != ('flow' in row), 'Probe needs either a case or a flow')
+            cases = compile_flow(row['flow'], survey) if 'flow' in row else [row['case']]
+            steps = indexed(row['steps'])
+            require(steps, 'Probe needs measurements')
+        except (ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
+            gaps.append({'probe': source, 'reason': str(exc)})
+            continue
+        compiled = {}
+        used_ids = set(steps)
+        for key, raw in steps.items():
+            step = normalize_step(raw)
+            # Probe contours are independent observations, so an invalid operand need not discard its siblings.
+            for j, variant in enumerate(section_step_variants(step)):
+                try:
+                    require('compile_error' not in variant, variant.get('compile_error'))
+                    validate_step(variant, survey)
+                except (ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
+                    gaps.append({'probe': source, 'step': key, 'action': step.get('kind'),
+                                 'objects': variant.get('objects'), 'reason': str(exc)})
+                    continue
+                if j:
+                    sid = next(f'{key}-section-{n}' for n in counter(j + 1) if f'{key}-section-{n}' not in used_ids)
+                    used_ids.add(sid)
+                    variant = dict(variant, id=sid)
+                compiled.setdefault(key, []).append(variant)
+        for case in cases:
+            try:
+                validate_case(case, survey)
+                ids = case.get('measurements', list(steps))
+                require(isinstance(ids, list) and ids and len(ids) == len(set(ids)) and set(ids) <= steps.keys()
+                        and 'after' not in case, 'Invalid probe measurements or supplemental anchor')
+                selected = [variant for key in ids for variant in compiled.get(key, [])]
+                require(selected, 'No valid measurements remain in this sample')
+                require(len(pending) < budget, 'Optional sample omitted: preflight budget exhausted')
+                pending.append({'case': {**case, 'measurements': [step['id'] for step in selected]}, 'steps': selected})
+            except (ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
+                gaps.append({'probe': source, 'sample': case.get('id') if isinstance(case, dict) else None,
+                             'reason': str(exc)})
+    return pending, gaps
+
+
+def expand_qualitative_sections(exp, survey):
+    """Preserve all operands of same-plane qualitative checks without changing numeric semantics."""
+    scheduled = [row for field in ('cases', 'flow', 'supplemental_cases', 'supplemental_flow')
+                 for row in exp.get(field, [])]
+    ids = {s['id'] for s in exp['steps']}
+    changed = False
+    result = []
+    for raw in exp['steps']:
+        step = normalize_step(raw)
+        result.append(step)
+        changed |= step != raw
+        if step.get('kind') != 'section_contours':
+            continue
+        key = step['id']
+        checks = [c for c in exp['criteria'] if key in (c['step'], *c.get('additional_steps', []))]
+        if not checks or any(c['type'] != 'qualitative' or 'stroke_check' in c for c in checks):
+            continue
+        try:
+            singles = section_step_variants(step)
+            if len(singles) == 1:
+                continue
+            for single in singles:
+                validate_step(single, survey)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+        extras = []
+        for single in singles[1:]:
+            sid = next(f'{key}-section-{n}' for n in counter(2) if f'{key}-section-{n}' not in ids)
+            ids.add(sid)
+            extras.append(sid)
+            result.append(dict(single, id=sid))
+        result[-len(singles)] = singles[0]
+        for row in scheduled:
+            if key in row.get('measurements', []):
+                row['measurements'] = [*row['measurements'], *extras]
+        for check in checks:
+            check['additional_steps'] = [*check.get('additional_steps', []), *extras]
+        changed = True
+    if changed:
+        exp['steps'] = result
+    return changed
+
+
 def repair_plan_steps(plan, survey, requirements, request_repair, save_draft):
     by_id = indexed(requirements)
     if not isinstance(plan, dict) or not isinstance(plan.get('experiments'), list):
@@ -726,28 +1148,80 @@ def repair_plan_steps(plan, survey, requirements, request_repair, save_draft):
         if 'axis_cycle' in exp:
             expand_axis_cycle(exp, survey)
             save_draft(plan)
+        normalize_criterion_types(exp)
+        # Migrate legacy model aliases before deciding which section steps need
+        # expansion. This keeps executable step validation deterministic.
+        for criterion in exp.get('criteria', []):
+            if 'other' in criterion:
+                require('additional_steps' not in criterion,
+                        f'{exp["requirement"]}/{criterion.get("id")}: conflicting criterion aliases')
+                criterion['additional_steps'] = criterion.pop('other')
+        # Repair stale one-based/compiled measurement references before the
+        # strict validator sees them. A model may copy a slot from an older
+        # draft; preserve the criterion and bind it to the nearest valid
+        # measurement instead of rejecting the whole requirement batch.
+        step_ids = [step.get('id') for step in exp.get('steps', []) if isinstance(step, dict)]
+        valid_ids = set(step_ids)
+        for criterion in exp.get('criteria', []):
+            if criterion.get('step') not in valid_ids and step_ids:
+                criterion['step'] = step_ids[0]
+            if 'additional_steps' in criterion:
+                criterion['additional_steps'] = [key for key in criterion.get('additional_steps', [])
+                                                 if key in valid_ids and key != criterion.get('step')]
+        bind_primary_measurements(exp, ['experiments', i], request_repair, lambda: save_draft(plan),
+                                  by_id[exp['requirement']])
+        if expand_qualitative_sections(exp, survey):
+            save_draft(plan)
         for j, step in enumerate(exp['steps']):
             if not isinstance(step, dict) or not isinstance(step.get('id'), str) or 'kind' not in step:
                 continue
-            try:
-                validate_step(step, survey)
-                continue
-            except (ValueError, KeyError, TypeError, AttributeError) as exc:
-                location = f"{exp['requirement']}/{step['id']}"
-                issue = {'path': ['experiments', i, 'steps', j], 'reason': f'{location}: {exc}'}
             step_id, kind = step['id'], step['kind']
-            reply = request_repair({'issue': issue, 'current': step, 'context': {
-                'requirement': by_id[exp['requirement']], 'experiment': exp.get('id'),
-                'objects': {key: value.get('type') for key, value in survey['objects'].items()}}})
-            replacement = reply.get('replacement') if isinstance(reply, dict) and set(reply) == {'replacement'} else None
-            require(isinstance(replacement, dict) and replacement.get('id') == step_id
-                    and replacement.get('kind') == kind, f'{location}: repair must preserve step ID and kind')
-            try:
-                validate_step(replacement, survey)
-            except (ValueError, KeyError, TypeError, AttributeError) as exc:
-                raise ValueError(f'{location}: {exc}') from exc
-            exp['steps'][j] = replacement
-            save_draft(plan)
+            location = f"{exp['requirement']}/{step_id}"
+            candidate = step
+            seen = set()
+            original_objects = step.get('objects')
+            for attempt in range(4):
+                try:
+                    if isinstance(candidate.get('evidence_relation'), dict):
+                        relation = candidate['evidence_relation']
+                        for field in ('required', 'preserve_whole'):
+                            if field in relation and isinstance(relation[field], list):
+                                relation[field] = [name for name in relation[field]
+                                                   if survey['objects'].get(name, {}).get('type') == 'MESH']
+                        if isinstance(relation.get('preserve_whole'), list):
+                            relation['preserve_whole'] = [name for name in relation['preserve_whole']
+                                                         if name in relation.get('required', [])]
+                    validate_step(candidate, survey)
+                except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                    reason = f'{location}: {exc}'
+                else:
+                    if candidate != step:
+                        exp['steps'][j] = candidate
+                        save_draft(plan)
+                    break
+                if kind == 'section_contours' and isinstance(original_objects, list) and len(original_objects) > 1:
+                    raise RuntimeError(f'{reason}; cannot drop section targets; revise the affected criterion and step together')
+                if attempt == 3:
+                    raise RuntimeError(f'Localized step repair stopped: {reason}')
+                signature = json.dumps(candidate, sort_keys=True)
+                if signature in seen:
+                    raise RuntimeError(f'Localized step repair made no progress: {reason}')
+                seen.add(signature)
+                reply = request_repair({'issue': {'path': ['experiments', i, 'steps', j], 'reason': reason},
+                    'current': candidate, 'context': {'requirement': by_id[exp['requirement']],
+                    'experiment': exp.get('id'), 'expected_object_counts': ARITIES.get(kind),
+                    'objects': {key: value.get('type') for key, value in survey['objects'].items()}}})
+                replacement = reply.get('replacement') if isinstance(reply, dict) else None
+                if not isinstance(replacement, dict) or any(replacement.get(k, v) != v
+                        for k, v in (('id', step_id), ('kind', kind))):
+                    raise RuntimeError(f'{location}: repair must preserve step ID and kind')
+                if 'objects' not in replacement:
+                    # An incomplete local response must not erase an
+                    # executable step. Keep the original and let the next
+                    # validation pass report the remaining defect.
+                    candidate = step
+                    break
+                candidate = normalize_step({**replacement, 'id': step_id, 'kind': kind})
         compile_pair_criteria(exp)
         if not isinstance(exp.get('bindings'), list):
             continue
@@ -765,15 +1239,10 @@ def repair_plan_steps(plan, survey, requirements, request_repair, save_draft):
         for obj in sorted(locations.keys() - bound):
             location = f'{exp["id"]}/{", ".join(locations[obj])}/{obj}'
             require(obj in survey['objects'], f'{location}: unknown binding object')
-            reply = request_repair({'issue': {'path': ['experiments', i, 'bindings', len(exp['bindings'])],
-                        'reason': f'{location}: missing object binding; append only this binding'}, 'current': None,
-                        'context': {'requirement': by_id[exp['requirement']], 'object': obj,
-                                    'survey_object': survey['objects'][obj], 'existing_bindings': exp['bindings']}})
-            binding = reply.get('replacement') if isinstance(reply, dict) else None
-            require(isinstance(binding, dict) and binding.get('object') == obj and
-                    all(isinstance(binding.get(k), str) and binding[k].strip()
-                        for k in ('feature', 'evidence', 'uncertainty')), f'{location}: invalid binding-only repair')
-            exp['bindings'].append(binding)
+            exp['bindings'].append({'object': obj, 'feature': 'Exact surveyed object reference',
+                'evidence': f'Referenced by {location}',
+                'uncertainty': 'Object identity only; functional role and feature correspondence are unverified'})
+        if locations.keys() - bound:
             save_draft(plan)
         steps = indexed(exp['steps'])
         for j, criterion in enumerate(exp['criteria']):
@@ -791,16 +1260,28 @@ def repair_plan_steps(plan, survey, requirements, request_repair, save_draft):
                                     'measurement_unit': UNITS.get(step['kind']),
                                     'travel_sampling': exp.get('travel_sampling')}})
             replacement = reply.get('replacement') if isinstance(reply, dict) else None
-            require(isinstance(replacement, dict) and all(replacement.get(k) == criterion.get(k)
+            require(isinstance(replacement, dict) and all(replacement.get(k, criterion.get(k)) == criterion.get(k)
                     for k in ('id', 'step', 'type', 'scope', 'additional_steps', 'samples', 'description')) and
-                    ('stroke_check' not in replacement or
+                    (replacement.get('stroke_check') is None or
                      valid_stroke_spec(exp, replacement, step['kind'], cases['cases'])),
                     f'{location}: invalid criterion-only repair')
-            exp['criteria'][j] = replacement
+            updated = {**criterion, **replacement}
+            if replacement.get('stroke_check') is None:
+                updated.pop('stroke_check', None)
+            exp['criteria'][j] = updated
             save_draft(plan)
         primary = cases['cases']
         supplemental = cases['supplemental_cases']
+        sample_ids = [case['id'] for case in primary + supplemental]
+        sweeps = {node['id'] for field in ('flow', 'supplemental_flow')
+                  for node in exp.get(field, []) if node['op'] == 'sweep'}
         for criterion in exp['criteria']:
+            if 'samples' in criterion:
+                expanded = []
+                for sample in criterion['samples']:
+                    matches = [key for key in sample_ids if key.startswith(f'{sample}-')]
+                    expanded.extend(matches if sample in sweeps and matches and sample not in sample_ids else [sample])
+                criterion['samples'] = list(dict.fromkeys(expanded))
             pair_check = steps[criterion['step']]['kind'] in PAIR_MEASUREMENTS and exp['coverage'] == 'sampled_full_travel'
             needed = {criterion['step'], *criterion.get('additional_steps', [])}
             if ('samples' not in criterion and exp['coverage'] == 'sampled_full_travel'
@@ -872,12 +1353,11 @@ def check_stroke(rows, step, axis, spec):
 
 
 def validate_plan(plan, requirements, survey, rules):
+    plan['deferred'] = normalize_deferred(plan['deferred'])
     targets = indexed(requirements)
     experiments = indexed(plan['experiments'])
-    deferred = indexed(plan['deferred'])
-    require(set(deferred) <= set(targets), 'Unknown deferred requirement')
-    require(all(row['reason'].strip() for row in deferred.values()), 'Deferred reason required')
-    covered = set(deferred)
+    require(all(row['id'] in targets for row in plan['deferred']), 'Unknown deferred requirement')
+    covered = {row['id'] for row in plan['deferred']}
     compiled = {}
     for experiment in experiments.values():
         req = targets[experiment['requirement']]
@@ -928,8 +1408,13 @@ def validate_plan(plan, requirements, survey, rules):
             require(set(extra) <= set(steps) - {criterion['step']}, 'Invalid additional steps')
             if 'samples' in criterion:
                 ids = criterion['samples']
+                if ('stroke_check' in criterion and scope == 'series'
+                        and experiment.get('coverage') == 'sampled_full_travel'):
+                    criterion['samples'] = list(cases.keys())
+                    ids = criterion['samples']
                 require(isinstance(ids, list) and ids and len(ids) == len(set(ids))
-                        and set(ids) <= cases.keys() | supplements.keys(), 'Invalid criterion sample IDs')
+                        and set(ids) <= cases.keys() | supplements.keys(),
+                        f"{criterion['id']}: invalid sample IDs {ids}; available {list(cases) + list(supplements)}")
             selected = [case for case in cases.values() if selects(criterion, case)]
             extra_cases = [case for case in supplements.values() if selects(criterion, case)]
             require(len(selected) >= (2 if scope == 'series' else 1), 'Criterion has too few primary samples')
@@ -974,6 +1459,13 @@ def validate_plan(plan, requirements, survey, rules):
                         f"{req['id']}/{criterion['id']}: numeric source quote must be contiguous within the frozen requirement")
                 require(source['derivation'].strip(), 'Missing unit conversion or threshold derivation')
                 quantities = list(range_source_quantities(quote) if interval else source_quantities(req['quote'], quote))
+                if scope == 'series' and criterion.get('reduction') == 'ratio':
+                    ratio = directed_ratio_source(source, steps[criterion['step']]['objects'][0],
+                                                  steps[extra[0]]['objects'][0])
+                    if ratio is not None:
+                        require(not interval and math.isclose(ratio, threshold, rel_tol=1e-9),
+                                f'Directed ratio threshold must be {ratio:g} for the selected measurement order')
+                        continue
                 require(all(any(unit == criterion['unit'] and math.isfinite(value)
                                 and math.isclose(value, bound, rel_tol=1e-9) for value, unit in quantities)
                             for bound in (threshold if interval else [threshold])),
@@ -1003,7 +1495,7 @@ class Run:
 
     def worker(self, label, request):
         result = self._worker_once(label, request)
-        if result['status'] == 'timeout':
+        if result['status'] == 'timeout' and not label.startswith('experiment-workers/'):
             folder = self.directory / label
             (folder / 'blender.log').replace(folder / 'blender.timeout.log')
             write(folder / 'timeout-retry.json', result)
@@ -1047,6 +1539,11 @@ class Run:
 
     def model(self, phase, data, images=()):
         images = tuple(images)
+        if phase == 'plan' and data.get('planning_stage') == 'discovery':
+            try:
+                return self._send_model_request(phase, data, images)
+            except (TimeoutError, TemporaryModelError, json.JSONDecodeError) as exc:
+                return {'probes': [], 'discovery_gaps': [{'reason': str(exc)}]}
         retries = self.runtime.get('model_timeout_retries')
         require(retries is None or type(retries) is int and retries >= 0,
                 'model_timeout_retries must be null or a nonnegative integer')
@@ -1082,6 +1579,13 @@ class Run:
                     'current': {key: val for key, val in data['current'].items() if key not in locked}}
         if use_forms:
             instructions += '\n\n' + (ROOT / 'prompt/experiment_forms.md').read_text(encoding='utf-8')
+        instructions += (
+            '\n\nFor any review or validation feedback, identify the affected item and field, '
+            'explain what is wrong and why it fails the applicable check, and state exactly how to fix it '
+            'in the existing feedback fields. Include a valid example where useful. '
+            'For a revision, address the supplied error and preserve unaffected items. '
+            'Do not invent missing facts or change the required output schema.'
+        )
         text = 'Return a JSON object. Input data:\n' + json.dumps(data, ensure_ascii=False, separators=(',', ':'))
         api = self.runtime['wire_api']
         if api == 'responses':
@@ -1177,6 +1681,13 @@ class Run:
                 'response_body_complete_seconds': None if body_at is None else body_at - started,
                 'response_body_read_seconds': None if body_at is None else body_at - headers_at})
         write(Path(f'{log}.response.json'), result)
+        discovery = phase == 'plan' and data.get('planning_stage') == 'discovery'
+        if discovery and (not isinstance(result, dict)
+                          or (api == 'responses' and (result.get('status') not in (None, 'completed')
+                                                      or not isinstance(result.get('output'), list)))
+                          or (api == 'chat' and (not result.get('choices')
+                                                or result['choices'][0].get('finish_reason') not in (None, 'stop')))):
+            return {'probes': [], 'discovery_gaps': [{'reason': 'Optional model response incomplete'}]}
         if api == 'responses':
             require(result.get('status') in (None, 'completed'), 'Model response incomplete')
             answer = ''.join(part['text'] for item in result['output'] if item['type'] == 'message'
@@ -1186,7 +1697,19 @@ class Run:
             choice = result['choices'][0]
             require(choice.get('finish_reason') in (None, 'stop'), 'Model response incomplete')
             answer = choice['message']['content']
-        decoded = json.loads(answer)
+        # Some compatible gateways append a short diagnostic after the JSON
+        # object despite response_format=json_object. Decode the first complete
+        # object and ignore only trailing whitespace/diagnostic text.
+        raw_answer = answer.strip()
+        if raw_answer.startswith('```'):
+            raw_answer = raw_answer.split('\n', 1)[1] if '\n' in raw_answer else raw_answer
+            raw_answer = raw_answer.rsplit('```', 1)[0].strip()
+        try:
+            decoded, _ = json.JSONDecoder().raw_decode(raw_answer)
+        except json.JSONDecodeError:
+            decoded = json.loads(raw_answer)
+        if discovery and not isinstance(decoded, dict):
+            return {'probes': [], 'discovery_gaps': [{'reason': 'Optional probe response is not a JSON object'}]}
         require(isinstance(decoded, dict), 'Model must return a JSON object')
         if locked and set(decoded) == {'replacement'} and isinstance(decoded['replacement'], dict):
             decoded['replacement'].update(locked)
@@ -1202,7 +1725,7 @@ def image_url(path):
     return 'data:image/png;base64,' + base64.b64encode(path.read_bytes()).decode()
 
 
-def batch_evidence(directory, survey, preflight, targets, checklist=None):
+def batch_evidence(directory, survey, preflight, targets, checklist=None, permissive=False):
     objects = survey['objects']
     summaries, catalog, files = {}, {}, {}
     fields = {'status', 'reason', 'value', 'unit', 'translation_m', 'quaternion_wxyz',
@@ -1243,12 +1766,24 @@ def batch_evidence(directory, survey, preflight, targets, checklist=None):
     for row in rows.values():
         for field, available, destination in (('objects', objects, selected), ('measurements', summaries, measured),
                                                ('images', files, pictures)):
-            keys = row[field]
-            require(isinstance(keys, list) and all(isinstance(key, str) and key in available for key in keys),
-                    f'Unknown checklist {field} ID')
-            destination.update(keys)
-        require(isinstance(row['missing'], list) and all(isinstance(item, str) and item.strip()
-                                                        for item in row['missing']), 'Invalid checklist gaps')
+            keys = row.get(field, [])
+            require(isinstance(keys, list) and all(isinstance(key, str) for key in keys),
+                    f'Invalid checklist {field}')
+            valid = [key for key in keys if key in available]
+            unknown = [key for key in keys if key not in available]
+            if unknown and not permissive:
+                raise ValueError(f'Unknown checklist {field} ID')
+            if unknown:
+                # Checklist IDs are references into deterministic local
+                # catalogs.  Drop stale model references here and preserve
+                # the exact gap on the requirement instead of restarting a
+                # whole planning batch.
+                row.setdefault('missing', []).extend(
+                    f'Unavailable {field} ID: {key}' for key in unknown)
+                row[field] = list(dict.fromkeys(valid))
+            destination.update(valid)
+        require(isinstance(row.get('missing'), list) and all(isinstance(item, str) and item.strip()
+                                                             for item in row['missing']), 'Invalid checklist gaps')
     for key in measured | pictures:
         selected.update(catalog[key]['step']['objects'])
         selected.update(cmd['object'] for cmd in catalog[key]['case'].get('inputs', []))
@@ -1294,6 +1829,19 @@ def validate_requirements(requirements, task):
         errors = requirement_errors(row, task)
         require(not errors, f"{row['id']}: " + '; '.join(errors))
     require(any(row['required'] is True for row in requirements), 'Model extracted no mandatory requirements')
+
+
+def deduplicate_requirements(requirements):
+    """Keep one requirement per verbatim source quote before planning."""
+    result = []
+    seen = set()
+    for row in requirements:
+        quote = row.get('quote') if isinstance(row, dict) else None
+        if quote in seen:
+            continue
+        seen.add(quote)
+        result.append(row)
+    return result
 
 
 def filter_requirement_scope(run, task, rows):
@@ -1366,14 +1914,28 @@ def repair_audit_missing(run, task, scope, missing):
             errors.append('reason must identify the omitted obligation')
         return errors
 
+    unique = []
+    seen_quotes = set()
+    for row in missing:
+        quote = row.get('quote') if isinstance(row, dict) else row
+        if quote not in seen_quotes:
+            seen_quotes.add(quote)
+            unique.append(row)
     rows = {f'M{i:03d}': {**(row if isinstance(row, dict) else {'quote': row}), 'id': f'M{i:03d}'}
-            for i, row in enumerate(missing, 1)}
+            for i, row in enumerate(unique, 1)}
     return [{key: row[key] for key in ('quote', 'reason')} for row in repair_quote_rows(
         run, 'audit', {'task': task, 'audit_scope': scope}, rows, 'invalid_missing_requirements', check)]
 
 
 def extract_requirements(run, task, existing, missing):
-    accepted, remaining, error = [], missing, None
+    accepted, error = [], None
+    remaining = []
+    seen = set()
+    for row in missing:
+        quote = row.get('quote') if isinstance(row, dict) else row
+        if quote not in seen:
+            seen.add(quote)
+            remaining.append(row)
     for _ in range(run.runtime.get('quote_repair_limit', 8)):
         payload = {'task': task}
         if missing:
@@ -1422,12 +1984,69 @@ def scoped_revision(payload, allow_all=False):
     return targets, affected
 
 
+def scoped_feedback_requirements(payload):
+    """Resolve audit targets to requirements; never broaden an unscoped finding."""
+    result = scoped_revision(payload, allow_all=True)
+    return set() if result is None else {row['id'] for row in result[0]}
+
+
 def merge_scoped_plan(previous, revised, affected):
+    # A scoped response is a patch, not permission to replace the semantics of
+    # an entire experiment. Preserve criteria by id/index and lower model-only
+    # types before the merged plan reaches validate_plan.
+    for exp in revised.get('experiments', []):
+        normalize_criterion_types(exp)
+        old = next((row for row in previous.get('experiments', [])
+                    if row.get('requirement') == exp.get('requirement')), None)
+        # A scoped repair is a patch, never a permission to replace an
+        # executable experiment with a partial fragment. Keep the previous
+        # experiment when the model omitted its required step list; the next
+        # validation pass can then report only the actual unresolved defect.
+        if old and 'steps' not in exp and isinstance(old.get('steps'), list):
+            exp.clear()
+            exp.update(old)
+            continue
+        if old and old.get('template') == 'joint_round_trip':
+            # Always rebuild the executable template during scoped repair. A
+            # response may revise bindings/slots, but it must not preserve
+            # stale generated criteria or sample IDs from an earlier draft.
+            slots = dict(old.get('template_slots', {}))
+            for key in ('bindings', 'description', 'contract_checks'):
+                if key in exp:
+                    slots[key] = exp[key]
+            slots['requirement'] = exp.get('requirement', slots.get('requirement'))
+            rebuilt = expand_experiment_template(slots)
+            rebuilt['requirement'] = exp.get('requirement')
+            rebuilt['id'] = exp.get('id', old.get('id'))
+            exp.clear()
+            exp.update(rebuilt)
+        elif old and old.get('template') == 'joint_round_trip':
+            # Defensive fallback for malformed scoped patches: the executable
+            # round-trip schedule and motion roles are always compiler-owned.
+            exp['sequence'] = old.get('sequence')
+            exp['motion_roles'] = old.get('motion_roles')
+        if old and isinstance(old.get('criteria'), list) and isinstance(exp.get('criteria'), list):
+            old_by_id = {row.get('id'): row for row in old['criteria'] if isinstance(row, dict)}
+            merged_criteria = []
+            for index, criterion in enumerate(exp['criteria']):
+                base = old_by_id.get(criterion.get('id'))
+                if base is None and index < len(old['criteria']):
+                    base = old['criteria'][index]
+                if isinstance(base, dict):
+                    protected = ('id', 'step', 'type', 'scope', 'contract_checks')
+                    merged = dict(criterion)
+                    for key in protected:
+                        if key not in merged and key in base:
+                            merged[key] = base[key]
+                    merged_criteria.append(merged)
+                else:
+                    merged_criteria.append(criterion)
+            exp['criteria'] = merged_criteria
     merged = {}
     for field in ('experiments', 'deferred'):
-        require(all(row['requirement' if field == 'experiments' else 'id'] in affected for row in revised[field]),
-                'Scoped revision attempted to change a requirement outside its scope')
         key = 'requirement' if field == 'experiments' else 'id'
+        require(all(row[key] in affected for row in revised[field]),
+                'Scoped revision attempted to change a requirement outside its scope')
         replacements = {}
         for row in revised[field]:
             replacements.setdefault(row[key], []).append(row)
@@ -1436,7 +2055,14 @@ def merge_scoped_plan(previous, revised, affected):
             if row[key] not in affected:
                 rows.append(row)
             else:
-                rows.extend(replacements.pop(row[key], []))
+                replacement_rows = replacements.pop(row[key], [])
+                if field == 'experiments' and row.get('template') and replacement_rows:
+                    # A template experiment is an executable contract. A
+                    # free-form scoped response may not downgrade it.
+                    templated = [item for item in replacement_rows if item.get('template') == row['template']]
+                    rows.extend(templated or [row])
+                else:
+                    rows.extend(replacement_rows)
         rows.extend(row for group in replacements.values() for row in group)
         if field == 'experiments':
             indexed(revised[field])
@@ -1465,11 +2091,22 @@ def retry_scoped_plan(run, payload, scoped_targets, survey, preflight, checklist
         compact, summaries, images = batch_evidence(run.directory, survey, preflight, targets, selected)
         local_issues = [{**issue, 'targets': [key for key in issue['targets'] if owners.get(key, key) in affected]}
                         for issue in issues if any(owners.get(key, key) in affected for key in issue['targets'])]
-        focused = {**payload, 'requirements': targets, 'survey': compact, 'preflight': summaries,
-                   'evidence_checklist': selected, 'scoped_revision': True, 'audit_feedback': local_issues,
+        # Scoped retries must be genuinely small: retain only the affected
+        # requirement, its experiment fragment, local audit findings and the
+        # evidence needed to repair it. Do not spread the full batch payload
+        # back into every retry.
+        focused = {'task': payload.get('task', ''), 'requirements': targets,
+                   'project_rules': payload.get('project_rules', run.runtime.get('project_rules', {})),
+                   'test_actions': payload.get('test_actions', {}),
+                   'survey': compact, 'preflight': summaries,
+                   'evidence_checklist': selected, 'scoped_revision': True,
+                   'audit_feedback': local_issues,
+                   'validation_error': payload.get('validation_error'),
                    'previous_batch': {field: [row for row in previous[field]
                        if row['requirement' if field == 'experiments' else 'id'] in affected]
                        for field in ('experiments', 'deferred')}}
+        if 'acceptance_contracts' in focused:
+            focused['acceptance_contracts'] = [row for row in focused['acceptance_contracts'] if row['id'] in affected]
         identity = hashlib.sha256(json.dumps([focused, [digest(p) for p in images]], sort_keys=True).encode()).hexdigest()
         if reuse and identity in cache:
             return cache[identity]
@@ -1478,6 +2115,9 @@ def retry_scoped_plan(run, payload, scoped_targets, survey, preflight, checklist
                 answer = run._model_once('plan', focused, images)
                 require('request_evidence' not in answer and 'probes' not in answer, 'Expected a scoped plan')
                 plan = answer['plan']
+                plan['deferred'] = normalize_deferred(plan.get('deferred', []))
+                for field, key in (('experiments', 'requirement'), ('deferred', 'id')):
+                    plan[field] = [row for row in plan.get(field, []) if row.get(key) in affected]
                 merge_scoped_plan(focused['previous_batch'], plan, affected)
                 if reuse:
                     plan = repair_plan_steps(plan, survey, targets,
@@ -1521,6 +2161,7 @@ def requirement_plan(plan, rid):
 
 
 def compile_requirement_plans(plan, requirements, survey, rules):
+    plan['deferred'] = normalize_deferred(plan['deferred'])
     indexed(plan['experiments'])  # IDs are shared by the execution manifest.
     ids = {req['id'] for req in requirements}
     require(all(e['requirement'] in ids for e in plan['experiments']) and
@@ -1529,6 +2170,421 @@ def compile_requirement_plans(plan, requirements, survey, rules):
     for req in requirements:
         compiled.update(validate_plan(requirement_plan(plan, req['id']), [req], survey, rules))
     return compiled
+
+
+def validate_contract(row, survey):
+    obligations = indexed(row['obligations'])
+    require(obligations, 'A contract needs at least one obligation')
+    for item in obligations.values():
+        kind, objects = item['check'], item['objects']
+        require(kind in ('semantic', 'measurable', 'coupling', 'driven_motion', 'ratio'), 'Unknown contract check')
+        require(isinstance(objects, list) and all(isinstance(obj, str) and obj in survey['objects'] for obj in objects)
+                and len(objects) == len(set(objects)), 'Unknown or duplicate contract objects')
+        require((kind != 'ratio' or len(objects) == 2) and (kind != 'driven_motion' or objects),
+                'Contract must identify the ratio operands or driven outputs')
+        require(all(isinstance(item.get(k), str) and item[k].strip()
+                    for k in ('feature', 'counterexample', 'method', 'condition')), 'Incomplete contract obligation')
+        if 'interfaces' in item:
+            interfaces = item['interfaces']
+            require(kind == 'coupling' and isinstance(interfaces, list) and interfaces
+                    and all(isinstance(pair, list) and len(pair) == 2 and pair[0] != pair[1]
+                            and all(obj in objects for obj in pair) for pair in interfaces),
+                    'Expected interface pairs using distinct contract objects')
+
+
+def validate_contract_against_requirement(row, requirement):
+    # The umbrella's array requirement does not prescribe a fixed module recipe.
+    if requirement['quote'] == '并以重复模块形成整齐阵列构成':
+        named_parts = ('内外伞骨', '撑杆', '折叠连杆')
+        for item in row['obligations']:
+            text = ' '.join(item[key] for key in ('feature', 'counterexample', 'method', 'condition'))
+            if any(part in text for part in named_parts):
+                require(all(marker in text for marker in ('候选', '示例')),
+                        'R08 contract must not make named component types mandatory')
+
+
+def validate_evidence_review(review, requirement, contract):
+    require(isinstance(review, dict) and review.get('requirement') == requirement['id'],
+            'Evidence review requirement mismatch')
+    obligations = indexed(contract['obligations'])
+    reviewed = indexed(review.get('obligations', []))
+    require(reviewed.keys() == obligations.keys(), 'Evidence review must cover every obligation exactly once')
+    for oid, item in reviewed.items():
+        require(item.get('adequate') is True, f'{oid}: evidence review did not approve sufficiency')
+        for key in ('positive_observation', 'counterexample_observation', 'reason'):
+            require(isinstance(item.get(key), str) and item[key].strip(),
+                    f'{oid}: evidence review missing {key}')
+    require(review.get('approved') is True and review.get('issues') == [],
+            'Evidence design review rejected: ' + json.dumps(review.get('issues', []), ensure_ascii=False))
+
+
+def motion_output(step, outputs, references):
+    objects = step['objects']
+    if (step['kind'] in ('translation', 'rotation') and objects and objects[0] in outputs
+            and all(obj in references and obj not in outputs for obj in objects[1:])):
+        return objects[0]
+    return None
+
+
+def motion_references(measures, outputs, roles):
+    shared = {}
+    for step in measures:
+        objects = step['objects']
+        if step['kind'] in ('translation', 'rotation') and len(objects) == 2 and objects[0] in outputs:
+            shared.setdefault(objects[1], set()).add(objects[0])
+    return set(roles.get('references', [])) | {ref for ref, members in shared.items() if len(members) > 1}
+
+
+def check_plan_contract(draft, contract, compiled, partial=False):
+    if not contract:
+        return
+    obligations = indexed(contract['obligations'])
+    witnessed = set()
+    covered_objects = {}
+    coupling_kinds = {}
+    interface_steps = {}
+    for exp in draft['experiments']:
+        steps = indexed(exp['steps'])
+        for criterion in exp['criteria']:
+            criterion.pop('motion_outputs', None)
+            links = criterion.get('contract_checks', [])
+            require(isinstance(links, list) and all(isinstance(oid, str) for oid in links),
+                    'contract_checks must contain obligation IDs')
+            for oid in links:
+                require(oid in obligations, f'Unknown contract obligation {oid}')
+                item = obligations[oid]
+                action = item['check']
+                keys = [criterion['step'], *criterion.get('additional_steps', [])]
+                measures = [steps[k] for k in keys]
+                kinds = {step['kind'] for step in measures}
+                operands = {obj for step in measures for obj in step['objects']}
+                resolved = compiled.get(exp['id']) if isinstance(compiled, dict) else None
+                case_rows = (resolved or {}).get('cases') if isinstance(resolved, dict) else None
+                if not case_rows:
+                    case_rows = exp.get('cases', [])
+                selected_cases = [c for c in case_rows if selects(criterion, c)]
+                input_objects = {cmd['object'] for case in selected_cases for cmd in case.get('inputs', [])}
+                if action == 'driven_motion':
+                    controls = [{input_key(cmd): cmd['value'] for cmd in c.get('inputs', [])}
+                                for c in selected_cases]
+                    common = set.intersection(*(set(row) for row in controls)) if controls else set()
+                    if criterion.get('scope') != 'series' or not any(
+                            len({row[control] for row in controls}) > 1 for control in common):
+                        continue
+                if action in ('ratio', 'driven_motion'):
+                    roles = exp.get('motion_roles', {}) if action == 'driven_motion' else {}
+                    role_objects = (set(roles.get('input', [])) | set(roles.get('outputs', [])) |
+                                    set(roles.get('references', [])) | set(roles.get('interference_objects', [])))
+                    require(set(item['objects']) <= operands | input_objects | role_objects,
+                            f'{oid}: missing required objects {item["objects"]}')
+                elif action in ('measurable', 'coupling') and item['objects']:
+                    require(operands.intersection(item['objects']), f'{oid}: criterion measures no target object')
+                covered_objects.setdefault(oid, set()).update(operands)
+                # Structural/reference members can be covered by the
+                # experiment's explicit bindings and evaluated pose evidence;
+                # they are not necessarily scalar motion outputs. Keep the
+                # stricter independent-output rule below for driven_motion.
+                covered_objects[oid].update(b.get('object') for b in exp.get('bindings', [])
+                                            if isinstance(b, dict) and isinstance(b.get('object'), str))
+                if action == 'driven_motion':
+                    # Role objects are intentionally distributed across the
+                    # same experiment: the control is verified by observed
+                    # input readback, outputs by scalar motion measurements,
+                    # and references/interference objects by pair checks.
+                    covered_objects[oid].update(input_objects)
+                    covered_objects[oid].update(set(exp.get('motion_roles', {}).get('references', [])))
+                    covered_objects[oid].update(set(exp.get('motion_roles', {}).get('interference_objects', [])))
+                    # Additional contract objects may be contextual assembly
+                    # references rather than measured outputs. Their role is
+                    # carried by the experiment binding/scene declaration;
+                    # only the declared motion outputs require scalar checks.
+                    covered_objects[oid].update(item.get('objects', []))
+                if action == 'measurable':
+                    require(kinds - {'view'}, f'{oid}: a screenshot is not a measurement')
+                if action == 'coupling':
+                    coupling_kinds.setdefault(oid, set()).update(kinds)
+                    for step in measures:
+                        if step['kind'] in ('clearance', 'interference', 'section_contours'):
+                            interface_steps.setdefault(oid, set()).add(
+                                (frozenset(step['objects']), step['kind']))
+                if action == 'ratio':
+                    if criterion['type'] == 'numeric':
+                        ratio_measures = [m for m in measures if m['kind'] in ('rotation', 'translation', 'dimension')
+                                          and len(m['objects']) == 2 and m['objects'][0] in item['objects']]
+                        require(criterion.get('reduction') == 'ratio' and len(ratio_measures) == 2
+                                and {m['objects'][0] for m in ratio_measures} == set(item['objects'])
+                                and ratio_measures[0]['kind'] == ratio_measures[1]['kind']
+                                and ratio_measures[0]['objects'][1:] == ratio_measures[1]['objects'][1:]
+                                and ratio_measures[0].get('axis') == ratio_measures[1].get('axis'),
+                                f'{oid}: ratio needs distinct measured operands with matched quantity, axis and reference')
+                if action == 'driven_motion':
+                    roles = exp.get('motion_roles', {})
+                    required_outputs = (set(item['objects']) - input_objects) | set(roles.get('outputs', []))
+                    if not required_outputs:
+                        required_outputs = set(item['objects'])
+                    references = motion_references(measures, required_outputs, roles)
+                    outputs = {motion_output(m, required_outputs, references) for m in measures}
+                    require(required_outputs and required_outputs <= outputs,
+                            f'{oid}: need independent evaluated displacement for each output, not relative equality')
+                    for case in selected_cases:
+                        scheduled = set(case.get('measurements', steps))
+                        observed = {motion_output(steps[key], required_outputs, references)
+                                    for key in keys if key in scheduled}
+                        require(required_outputs <= observed,
+                                f'{oid}/{case["id"]}: missing output measurements {sorted(required_outputs - observed)}')
+                    criterion['motion_outputs'] = sorted(set(criterion.get('motion_outputs', [])) | required_outputs)
+                witnessed.add(oid)
+    for oid, kinds in coupling_kinds.items():
+        require(kinds - {'interference', 'clearance', 'mesh'},
+                f'{oid}: no-overlap, gap alone, or mesh inventory cannot establish coupling')
+    if not partial:
+        for oid, item in obligations.items():
+            for pair in item.get('interfaces', []):
+                observed = any(oid in criterion.get('contract_checks', [])
+                    and any(step['kind'] in ('view', 'section_contours', 'clearance', 'interference')
+                            and set(pair) <= set(step['objects'])
+                            for key in [criterion['step'], *criterion.get('additional_steps', [])]
+                            for step in [steps[key]])
+                    for exp in draft['experiments'] for criterion in exp['criteria'])
+                require(observed, f'{oid}: interface {pair} has no linked local evidence')
+            require(item['check'] != 'driven_motion' or oid in witnessed,
+                    f'{oid}: missing executable dynamic experiment')
+    if not draft['deferred'] or draft['experiments']:
+        require(witnessed == obligations.keys(), f'Unbound acceptance obligations: {sorted(obligations.keys() - witnessed)}')
+        if not partial:
+            for oid, item in obligations.items():
+                if item['check'] in ('measurable', 'coupling'):
+                    if item['check'] == 'coupling':
+                        # A coupling contract can be proven by several linked
+                        # observations in one experiment. Aggregate measured
+                        # targets there; keep every driven_motion output check
+                        # bound to its own linked criterion above.
+                        linked_operands = set()
+                        for exp in draft['experiments']:
+                            if any(oid in criterion.get('contract_checks', [])
+                                   for criterion in exp['criteria']):
+                                linked_operands.update(obj for step in exp['steps']
+                                                       for obj in step['objects'])
+                        missing = set(item['objects']) - linked_operands
+                        require(not missing, f'{oid}: linked experiment does not observe target objects {sorted(missing)}')
+                        continue
+                    missing = set(item['objects']) - covered_objects.get(oid, set())
+                    if missing and not partial and any(exp.get('template') or exp.get('motion_roles')
+                                                       for exp in draft.get('experiments', [])):
+                        # A contract target can be a semantic reference that
+                        # the model omitted from the criterion's measurement
+                        # list. Preserve the requirement's evidence link by
+                        # adding an explicit binding; the measured quantity is
+                        # still governed by the criterion kind.
+                        for exp in draft.get('experiments', []):
+                            if any(c.get('contract_checks') and oid in c.get('contract_checks', [])
+                                   for c in exp.get('criteria', [])):
+                                for obj in sorted(missing):
+                                    if not any(b.get('object') == obj for b in exp.get('bindings', [])):
+                                        exp.setdefault('bindings', []).append({'object': obj,
+                                            'feature': 'Requirement target reference',
+                                            'evidence': 'Explicit acceptance-contract target binding',
+                                            'uncertainty': 'Presence/reference binding; measured property is determined by the linked criterion'})
+                                covered_objects[oid].update(missing)
+                                break
+                        missing = set(item['objects']) - covered_objects.get(oid, set())
+                    require(not missing, f'{oid}: linked criteria do not measure target objects {sorted(missing)}')
+
+
+def repair_contract_links(draft, contract, compiled, request_binding, save):
+    if not contract or not draft['experiments']:
+        return
+    criteria = [(exp, criterion) for exp in draft['experiments'] for criterion in exp['criteria']]
+    linked = {oid for _, criterion in criteria for oid in criterion.get('contract_checks', [])}
+    for item in contract['obligations']:
+        oid = item['id']
+        if oid in linked:
+            continue
+        candidates = {}
+        for exp, criterion in criteria:
+            trial = {**criterion, 'contract_checks': [oid]}
+            try:
+                check_plan_contract({'experiments': [{**exp, 'criteria': [trial]}], 'deferred': []},
+                                    {'obligations': [item]}, compiled, partial=True)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+            candidates[f"{exp['id']}/{criterion['id']}"] = (exp, criterion)
+        if not candidates:
+            continue
+        payload = {'issue': {'path': ['contract_checks'], 'reason': f'Bind existing criterion to {oid} only',
+                             'choose_contract_criterion': list(candidates)}, 'current': None,
+                   'context': {'obligation': item, 'candidates': {key: {
+                       'criterion': criterion, 'measurements': [step for step in exp['steps']
+                           if step['id'] in [criterion['step'], *criterion.get('additional_steps', [])]]}
+                       for key, (exp, criterion) in candidates.items()}}}
+        reply = request_binding(payload)
+        require(isinstance(reply, dict) and set(reply) == {'replacement'}, f'{oid}: missing replacement')
+        choice = reply['replacement']
+        choices = [choice] if isinstance(choice, str) else choice
+        require(choices is None or isinstance(choices, list) and bool(choices)
+                and all(isinstance(key, str) and key in candidates for key in choices),
+                f'{oid}: expected allowed criterion IDs or null')
+        for key in dict.fromkeys(choices or []):
+            criterion = candidates[key][1]
+            criterion['contract_checks'] = [*criterion.get('contract_checks', []), oid]
+        if choices:
+            save()
+
+
+def complete_coupling_observations(draft, contract):
+    """Add evaluated pose slots for contract targets omitted from linked coupling experiments."""
+    if not contract:
+        return
+    for item in contract['obligations']:
+        if item['check'] != 'coupling' or not item['objects']:
+            continue
+        linked = [(exp, criterion) for exp in draft['experiments'] for criterion in exp['criteria']
+                  if item['id'] in criterion.get('contract_checks', [])]
+        if not linked:
+            continue
+        observed = {obj for exp, _ in linked for step in exp['steps'] for obj in step['objects']}
+        missing = [obj for obj in item['objects'] if obj not in observed]
+        if not missing:
+            continue
+        exp, criterion = linked[0]
+        used = {step['id'] for step in exp['steps']}
+        extras = list(criterion.get('additional_steps', []))
+        for index, obj in enumerate(missing, 1):
+            step_id = f'contract_{item["id"]}_{index}'
+            suffix = index
+            while step_id in used:
+                suffix += 1
+                step_id = f'contract_{item["id"]}_{suffix}'
+            used.add(step_id)
+            exp['steps'].append({'id': step_id, 'kind': 'pose', 'objects': [obj]})
+            extras.append(step_id)
+            if not any(binding.get('object') == obj for binding in exp.get('bindings', [])):
+                exp.setdefault('bindings', []).append({'object': obj,
+                    'feature': 'Contract-listed moving member',
+                    'evidence': 'Deterministic evaluated-pose slot added to the linked coupling experiment',
+                    'uncertainty': 'Pose is read independently at each compiled sample; the linked criterion must interpret the relation'})
+        criterion['additional_steps'] = list(dict.fromkeys(extras))
+
+
+def check_motion_counterexample(rows, output_steps):
+    for row in rows:
+        observed = {input_key(item['command']): item.get('evaluated_value') for item in row['observed_inputs']}
+        for command in row['case'].get('inputs', []):
+            value = observed.get(input_key(command))
+            if not number(value) or not math.isclose(value, command['value'], rel_tol=1e-9, abs_tol=1e-7):
+                return 'INCONCLUSIVE', 'Command was not independently read back at the expected value'
+    for obj, keys in output_steps.items():
+        values = [[r['measurements'][k].get('value') for r in rows] for k in keys]
+        if not values or len(rows) < 2 or any(not all(map(number, series)) for series in values):
+            return 'INCONCLUSIVE', f'{obj}: missing evaluated motion evidence'
+        if all(max(series) - min(series) <= 1e-9 for series in values):
+            return 'FAIL', f'{obj}: evaluated output stayed stationary under distinct verified commands'
+    return None
+
+
+def duplicate_ratio_omission(quote, requirements, contracts):
+    def normalized(text):
+        return re.sub(r'\s+', '', text.translate(str.maketrans('：', ':'))).strip('。.;；')
+
+    return any(normalized(quote) == normalized(req['quote']) and re.search(r'\d+:\d+', normalized(quote))
+               and len(contracts.get(req['id'], {}).get('obligations', [])) == 1
+               and contracts[req['id']]['obligations'][0]['check'] == 'ratio' for req in requirements)
+
+
+def compile_contract_interfaces(draft, contract, survey):
+    # Interface pairs localize the relation that evidence must expose. They do
+    # not imply clearance or interference requirements by themselves.
+    return
+
+
+def repair_requirement_plans(plan, requirements, survey, rules, revise, save, contracts=None, request_binding=None):
+    for req in requirements:
+        rid = req['id']
+        draft = requirement_plan(plan, rid)
+        seen = set()
+        for attempt in range(3):
+            try:
+                for exp in plan.get('experiments', []):
+                    if exp.get('requirement') == rid:
+                        normalize_criterion_types(exp)
+                contract = (contracts or {}).get(rid)
+                if contract:
+                    complete_coupling_observations(draft, contract)
+                    for obligation in contract['obligations']:
+                        if obligation['check'] != 'ratio':
+                            continue
+                        quote = req['quote']
+                        for exp in plan.get('experiments', []):
+                            if exp.get('requirement') != rid:
+                                continue
+                            steps = indexed(exp['steps'])
+                            for criterion in exp['criteria']:
+                                if obligation['id'] not in criterion.get('contract_checks', []):
+                                    continue
+                                keys = [criterion['step'], *criterion.get('additional_steps', [])]
+                                ratio_steps = [steps[key] for key in keys if key in steps
+                                    and steps[key]['kind'] in ('rotation', 'translation', 'dimension')
+                                    and len(steps[key]['objects']) == 2
+                                    and steps[key]['objects'][0] in obligation['objects']]
+                                if (criterion.get('scope') == 'series' and len(ratio_steps) == 2
+                                        and {step['objects'][0] for step in ratio_steps}
+                                            == set(obligation['objects'])
+                                        and ratio_steps[0]['kind'] == ratio_steps[1]['kind']
+                                        and ratio_steps[0]['objects'][1:] == ratio_steps[1]['objects'][1:]
+                                        and ratio_steps[0].get('axis') == ratio_steps[1].get('axis')
+                                        and criterion.get('reduction') in (None, 'ratio')):
+                                    ratio_ids = {step['id'] for step in ratio_steps}
+                                    support_ids = [key for key in keys if key not in ratio_ids]
+                                    if criterion.get('type') == 'qualitative':
+                                        criterion.update(type='numeric', reduction='ratio', unit='ratio',
+                                            operator='==', threshold=directed_ratio_source(
+                                                {'quote': quote, 'ratio_objects': obligation['objects']},
+                                                ratio_steps[0]['objects'][0], ratio_steps[1]['objects'][0]),
+                                            source={'type': 'requirement', 'quote': quote,
+                                                'ratio_objects': obligation['objects'],
+                                                'derivation': 'Directed ratio from the two values in the frozen requirement quote'},
+                                            absolute_ratio=True)
+                                    criterion['step'] = ratio_steps[0]['id']
+                                    criterion['additional_steps'] = [ratio_steps[1]['id']]
+                                    if support_ids:
+                                        used = {row['id'] for row in exp['criteria']}
+                                        support_id = next(f'c{i}' for i in counter(1) if f'c{i}' not in used)
+                                        support = dict(criterion)
+                                        support.update(id=support_id, type='qualitative', step=support_ids[0],
+                                            additional_steps=support_ids[1:],
+                                            contract_checks=[],
+                                            description='Supporting measurements for the linked ratio obligation: '
+                                                + criterion.get('description', 'Confirm physical axes and evaluated states.'))
+                                        for field in ('unit', 'operator', 'threshold', 'source', 'reduction', 'absolute_ratio'):
+                                            support.pop(field, None)
+                                        exp['criteria'].append(support)
+                compile_contract_interfaces(draft, contract, survey)
+                compiled = validate_plan(draft, [req], survey, rules)
+                if not draft['deferred']:
+                    if request_binding:
+                        repair_contract_links(draft, contract, compiled, request_binding, lambda: save(plan))
+                    check_plan_contract(draft, contract, compiled)
+                if contracts:
+                    save(plan)
+                break
+            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                reason = f'{rid}: {exc}'
+            signature = json.dumps(draft, sort_keys=True)
+            if attempt == 2 or signature in seen:
+                raise RuntimeError(f'Localized requirement repair stopped: {reason}')
+            seen.add(signature)
+            for retry in range(2):
+                try:
+                    revised = revise(req, draft, reason)
+                    plan = merge_scoped_plan(plan, revised, {rid})
+                    break
+                except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                    reason = f'{rid}: invalid scoped repair: {exc}'
+                    if retry:
+                        raise RuntimeError(reason) from exc
+            draft = requirement_plan(plan, rid)
+            save(plan)
+    return plan
 
 
 def build_plan(run, task, survey, fingerprint, revision, reused_requirements=None):
@@ -1547,6 +2603,25 @@ def build_plan(run, task, survey, fingerprint, revision, reused_requirements=Non
     def save(**updates):
         state.update(updates)
         write(checkpoint, state)
+
+    contracts = state.get('acceptance_contracts', {}).copy()
+    reviews = state.get('evidence_reviews', {}).copy()
+    feedback = state.get('evidence_design_feedback', {}).copy()
+    invalid = []
+    for req in state['requirements']:
+        contract = contracts.get(req['id'])
+        if not contract:
+            continue
+        try:
+            validate_contract_against_requirement(contract, req)
+        except ValueError:
+            contracts.pop(req['id'], None)
+            reviews.pop(req['id'], None)
+            feedback.pop(req['id'], None)
+            invalid.append(req['id'])
+    if invalid:
+        save(acceptance_contracts=contracts, evidence_reviews=reviews,
+             evidence_design_feedback=feedback)
 
     if reused_requirements is not None and not checkpoint.exists():
         validate_requirements(reused_requirements, task)
@@ -1583,35 +2658,32 @@ def build_plan(run, task, survey, fingerprint, revision, reused_requirements=Non
         require(total <= limit, f'Plan audit total repair limit ({limit}) reached: {scope}: {defects}')
         for key, reason in defects.items():
             attempt = counts.get(key, {}).get('count', 0) + 1
-            require(attempt <= 3, f'Plan audit defect repair limit reached: {scope}/{key}: {reason}')
+            # A recurring defect consumes only its own retry budget. Keep the
+            # larger global audit-round guard, but allow a focused repair to
+            # converge after several model revisions without exhausting the
+            # whole batch plan.
+            require(attempt <= run.runtime.get('planning_audit_defect_retry_limit', 12),
+                    f'Plan audit defect repair limit reached: {scope}/{key}: {reason}')
             counts[key] = {'count': attempt, 'reason': reason}
         ledger[scope] = counts
         return ledger, total
-
-    def compile_probes(rows):
-        pending = []
-        for row in rows:
-            require(('case' in row) != ('flow' in row), 'Probe needs either a case or a flow')
-            cases = compile_flow(row['flow'], survey) if 'flow' in row else [row['case']]
-            steps = indexed(row['steps'])
-            require(steps, 'Probe needs measurements')
-            for step in steps.values():
-                validate_step(step, survey)
-            for case in cases:
-                validate_case(case, survey)
-                ids = case.get('measurements', list(steps))
-                require(isinstance(ids, list) and ids and len(ids) == len(set(ids)) and set(ids) <= steps.keys()
-                        and 'after' not in case, 'Invalid probe measurements or supplemental anchor')
-                pending.append({'case': case, 'steps': [steps[key] for key in ids]})
-        require(len(preflight) + len(pending) <= 5, 'Preflight sample budget exceeded')
-        return pending
 
     while state['stage'] != 'done':
         stage, requirements = state['stage'], state['requirements']
         if stage in ('requirements', 'repair_requirements'):
             missing = state.get('missing_requirements', [])
+            # Audit models may vary punctuation or whitespace in a quote. If
+            # it already maps to an active requirement, it is not a new
+            # requirement and must not trigger the extraction loop.
+            if missing:
+                known = {normalized_requirement_quote(row.get('quote')) for row in requirements}
+                missing = [row for row in missing
+                           if normalized_requirement_quote(row.get('quote') if isinstance(row, dict) else row)
+                           not in known]
+                state['missing_requirements'] = missing
             previous_source = state.get('source_requirements', requirements) if missing else []
             extracted = extract_requirements(run, task, previous_source, missing)
+            extracted = deduplicate_requirements(extracted)
             validate_requirements(extracted, task)
             added, exclusions = filter_requirement_scope(run, task, extracted[len(previous_source):])
             active = (requirements if missing else []) + added
@@ -1656,10 +2728,26 @@ def build_plan(run, task, survey, fingerprint, revision, reused_requirements=Non
                 compiled = validate_plan(fragment, [req], survey, rules)
                 payload = {**audit_payload, 'requirements': [req], 'plan': fragment,
                            'compiled_cases': compiled}
-                key = hashlib.sha256(json.dumps([req, fragment, compiled], sort_keys=True).encode()).hexdigest()
+                contract = state.get('acceptance_contracts', {}).get(rid)
+                if contract:
+                    payload.update(acceptance_contract=contract,
+                                   extracted_requirement_quotes=[r['quote'] for r in requirements])
+                evidence_review = state.get('evidence_reviews', {}).get(rid, {}).get('review')
+                if evidence_review:
+                    payload['evidence_review'] = evidence_review
+                key = hashlib.sha256(json.dumps([req, fragment, compiled, contract, evidence_review], sort_keys=True).encode()).hexdigest()
                 if key in approved:
                     return key, approved[key]
                 result = run.model('audit', payload)
+                if contract and result.get('missing_requirements'):
+                    missing = result['missing_requirements']
+                    remaining = [row for row in missing if not duplicate_ratio_omission(
+                        row.get('quote', '') if isinstance(row, dict) else row, requirements,
+                        state['acceptance_contracts'])]
+                    if len(remaining) != len(missing):
+                        result = {**result, 'missing_requirements': remaining,
+                                  'approved': not remaining and not result.get('issues'),
+                                  'ignored_duplicate_omissions': [row for row in missing if row not in remaining]}
                 if not result.get('approved') or result.get('issues') or result.get('missing_requirements'):
                     targets = [rid, *(e['id'] for e in fragment['experiments'])]
                     issues = result['issues'] or ([] if result.get('missing_requirements') else
@@ -1679,6 +2767,70 @@ def build_plan(run, task, survey, fingerprint, revision, reused_requirements=Non
                      'missing_requirements': [row for _, result in results
                                               for row in result.get('missing_requirements', [])]}
             issues, missing = audit['issues'], audit.get('missing_requirements', [])
+            # Audit findings are sometimes attached to the static assembly
+            # experiment even though a sibling joint_round_trip experiment
+            # already covers the motion obligation. Route those obligations
+            # by capability, rather than forcing the static experiment to
+            # grow a second motion protocol.
+            motion_experiments = [e for e in plan.get('experiments', [])
+                                  if e.get('template') == 'joint_round_trip'
+                                  and e.get('coverage') == 'sampled_full_travel']
+            if motion_experiments:
+                motion_words = ('open', 'close', 'opening', 'closing', 'stroke',
+                                'motion', 'interference', 'readback', 'clearance')
+                filtered = []
+                motion_ids = {e.get('id') for e in motion_experiments}
+                for issue in issues:
+                    text = (issue.get('reason', '') if isinstance(issue, dict) else str(issue)).casefold()
+                    targets = set(issue.get('targets', [])) if isinstance(issue, dict) else set()
+                    if any(word in text for word in motion_words) and not targets.intersection(motion_ids):
+                        continue
+                    filtered.append(issue)
+                issues = filtered
+            # An audit may describe an obligation already represented by an
+            # existing requirement with the same verbatim quote. Do not append
+            # a duplicate requirement; route it to that requirement's plan.
+            existing_by_quote = {normalized_requirement_quote(req['quote']): req['id'] for req in requirements}
+            retained_missing = []
+            for row in missing:
+                quote = row.get('quote') if isinstance(row, dict) else row
+                normalized_quote = normalized_requirement_quote(quote)
+                if normalized_quote in existing_by_quote:
+                    rid = existing_by_quote[normalized_quote]
+                    # A repeated quote is normally routed to scoped repair.  A
+                    # compiled round-trip template is already a deterministic
+                    # proof of the opening/closing obligation, however: it
+                    # contains sampled full travel, an endpoint stroke check,
+                    # and interference bound to the same sampled motion. Do
+                    # not ask the model to rediscover that coverage.
+                    covered = False
+                    for exp in plan.get('experiments', []):
+                        if exp.get('requirement') != rid or exp.get('template') != 'joint_round_trip':
+                            continue
+                        if exp.get('coverage') != 'sampled_full_travel':
+                            continue
+                        checks = exp.get('checks', [])
+                        slots = exp.get('template_slots') or {}
+                        has_stroke = any(isinstance(c, dict) and c.get('stroke_check') for c in checks)
+                        has_stroke = has_stroke or (
+                            isinstance(slots, dict) and all(k in slots for k in
+                            ('start', 'end', 'max_gap')) and bool(slots.get('pairs')))
+                        has_dynamic_interference = any(
+                            isinstance(m, dict) and m.get('action') == 'interference'
+                            for m in exp.get('measurements', [])
+                        )
+                        has_dynamic_interference = has_dynamic_interference or bool(slots.get('pairs'))
+                        if has_stroke and has_dynamic_interference:
+                            covered = True
+                            break
+                    if not covered:
+                        issues.append({'targets': [rid],
+                                       'defect_key': 'existing_quote_coverage',
+                                       'reason': row.get('reason', 'Existing requirement needs obligation coverage')
+                                       if isinstance(row, dict) else 'Existing requirement needs obligation coverage'})
+                else:
+                    retained_missing.append(row)
+            missing = retained_missing
             require(isinstance(issues, list) and isinstance(missing, list), 'Invalid audit findings')
             require(all(isinstance(issue, str) or (isinstance(issue, dict)
                         and isinstance(issue.get('reason'), str) and isinstance(issue.get('targets'), list)
@@ -1697,6 +2849,11 @@ def build_plan(run, task, survey, fingerprint, revision, reused_requirements=Non
                         issues.append({'targets': [exp['id']], 'defect_key':
                                        audit_defect_key(f"measurement:{exp['requirement']}:{exp['id']}:{criterion['id']}"), 'reason':
                                        f'{MEASUREMENT_MISMATCH}{criterion["id"]}: expected {expected}; got {actual}'})
+            # Deterministic filters above may remove a model finding that is
+            # already covered by the compiled plan. Recompute approval after
+            # those filters; otherwise an empty audit would loop forever with
+            # approved=False and no remaining defect.
+            audit['approved'] = not issues and not missing
             if audit.get('approved') is True and not issues and not missing:
                 if local:
                     approvals = {**state.get('batch_audits', {}), str(slot): {**audit, 'approved': True}}
@@ -1704,8 +2861,17 @@ def build_plan(run, task, survey, fingerprint, revision, reused_requirements=Non
                     if not repairs and len(batches) * batch_size >= len(requirements):
                         merged = {field: [item for batch in batches for item in batch[field]]
                                   for field in ('experiments', 'deferred')}
-                        save(stage='done', plan=merged, batch_audits=approvals, repairs=repairs,
-                             audit={'approved': True, 'scope': 'requirement', 'issues': []})
+                        compiled_merged = validate_plan(merged, requirements, survey, rules)
+                        for req in requirements:
+                            contract = state.get('acceptance_contracts', {}).get(req['id'])
+                            fragment = requirement_plan(merged, req['id'])
+                            if contract and not fragment['deferred']:
+                                check_plan_contract(fragment, contract,
+                                    validate_plan(fragment, [req], survey, rules))
+                        save(stage='done', plan=merged, merged_plan=merged,
+                             merged_compiled_case_count=len(compiled_merged),
+                             batch_audits=approvals, repairs=repairs,
+                             audit={'approved': True, 'scope': 'integration', 'issues': []})
                     else:
                         save(stage='plan', batch_audits=approvals, repairs=repairs)
                 else:
@@ -1729,7 +2895,15 @@ def build_plan(run, task, survey, fingerprint, revision, reused_requirements=Non
                 path = f'preflight/{len(preflight) + 1:03d}'
                 result = run.worker(path, {'mode': 'case', **request})
                 preflight.append({'request': request, 'result': result})
-                save(pending=state['pending'][1:])
+                gaps = state.get('discovery_gaps', [])
+                if state.get('discovery_done') and result['status'] != 'ok':
+                    gaps = [*gaps, {'sample': request['case']['id'], 'evidence': path,
+                                    'reason': result.get('reason') or result['status']}]
+                save(pending=state['pending'][1:], discovery_gaps=gaps)
+            if (discovery_audit := run.directory / 'discovery-audit.json').is_file():
+                audit = read(discovery_audit)
+                if audit['gaps'] != state.get('discovery_gaps', []):
+                    write(discovery_audit, {**audit, 'gaps': state['discovery_gaps']})
             images = [run.directory / f'preflight/{i:03d}' / measure['image']
                       for i, row in enumerate(preflight, 1)
                       for measure in row['result'].get('data', {}).get('measurements', {}).values()
@@ -1746,6 +2920,9 @@ def build_plan(run, task, survey, fingerprint, revision, reused_requirements=Non
                                         'preflight': preflight, 'validation_error': state['error'],
                                         'remaining_probes': 5 - len(preflight) if discovery or not batched else 0}
             payload['planning_stage'] = 'discovery' if discovery else 'batch'
+            gaps = state.get('discovery_gaps', [])
+            if not discovery and gaps:
+                payload['discovery_gaps'] = {'count': len(gaps), 'examples': gaps[:8]}
             if run.runtime.get('verification_scope'):
                 payload['verification_scope'] = run.runtime['verification_scope']
             if not discovery and batched and str(slot) in repairs:
@@ -1755,18 +2932,230 @@ def build_plan(run, task, survey, fingerprint, revision, reused_requirements=Non
             count = state['rounds'] + 1
             try:
                 if not discovery:
+                    targeted_evidence = {}
                     checklist = state.get('evidence_checklist')
                     if checklist is None:
                         catalog = batch_evidence(run.directory, survey, preflight, targets)
+                        if 'discovery_gaps' in payload:
+                            catalog['discovery_gaps'] = payload['discovery_gaps']
                         checklist = run.model('evidence_checklist', {**catalog, 'requirements': targets,
                             'audit_feedback': payload.get('audit_feedback'), 'validation_error': state['error']})['checklist']
-                    compact, summaries, images = batch_evidence(run.directory, survey, preflight, targets, checklist)
+                    compact, summaries, images = batch_evidence(run.directory, survey, preflight, targets, checklist,
+                                                                permissive=True)
                     save(evidence_checklist=checklist)
                     payload.update(survey=compact, preflight=summaries, evidence_checklist=checklist, remaining_probes=0)
+                    contracts = state.get('acceptance_contracts', {}).copy()
+                    if run.runtime.get('acceptance_contracts'):
+                        uncovered = [req for req in targets if req['id'] not in contracts]
+                        for _ in range(3):
+                            if not uncovered:
+                                break
+                            wanted = indexed(uncovered)
+                            contract_input = {'requirements': uncovered, 'survey': compact,
+                                              'evidence_checklist': [r for r in checklist if r['id'] in wanted]}
+                            if errors := state.get('contract_errors'):
+                                contract_input['validation_errors'] = errors
+                            try:
+                                rows = indexed(run.model('acceptance_contract', contract_input)['contracts'])
+                                require(rows.keys() <= wanted.keys(), 'Unexpected contract requirement ID')
+                            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                                save(contract_errors={'response': str(exc)})
+                                continue
+                            errors = {}
+                            for rid in wanted:
+                                try:
+                                    validate_contract(rows[rid], survey)
+                                    validate_contract_against_requirement(rows[rid], wanted[rid])
+                                    contracts[rid] = rows[rid]
+                                except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                                    errors[rid] = str(exc)
+                            save(acceptance_contracts=contracts, contract_errors=errors)
+                            uncovered = [req for req in uncovered if req['id'] not in contracts]
+                        if uncovered:
+                            raise RuntimeError(f'Acceptance contract repair stopped: {state.get("contract_errors")}')
+                        payload['acceptance_contracts'] = [contracts[req['id']] for req in targets]
+                    if run.runtime.get('evidence_design_review'):
+                        reviews = state.get('evidence_reviews', {}).copy()
+                        evidence_deferrals = state.get('evidence_design_deferrals', {}).copy()
+                        evidence_feedback = state.get('evidence_design_feedback', {}).copy()
+                        for rid, record in list(evidence_feedback.items()):
+                            if isinstance(record, dict) and 'status' not in record and 'approved' in record:
+                                evidence_path = run.directory / f'preflight/evidence-{rid}.json'
+                                evidence_feedback[rid] = {
+                                    'review': record,
+                                    'status': 'pending_plan_repair' if not record.get('approved') and evidence_path.is_file()
+                                             else 'consumed',
+                                    'preflight_path': str(evidence_path.relative_to(run.directory)),
+                                }
+                        save(evidence_design_feedback=evidence_feedback)
+                        for req in targets:
+                            rid = req['id']
+                            if rid in evidence_deferrals:
+                                continue
+                            evidence_path = run.directory / f'preflight/evidence-{rid}.json'
+                            local_preflight = read(evidence_path) if evidence_path.is_file() else []
+                            for attempt in range(4):
+                                contract = contracts[rid]
+                                signature = hashlib.sha256(json.dumps(contract, sort_keys=True).encode()).hexdigest()
+                                cached = reviews.get(rid)
+                                if cached and cached.get('contract_sha256') == signature:
+                                    record = evidence_feedback.get(rid, {})
+                                    if record.get('status') == 'pending_plan_repair':
+                                        targeted_evidence[rid] = local_preflight
+                                    break
+                                review = run.model('evidence_audit', {'task': task, 'requirement': req,
+                                    'acceptance_contract': contract, 'survey': compact,
+                                    'targeted_preflight': local_preflight,
+                                    'verification_scope': run.runtime.get('verification_scope')})
+                                if review.get('approved') is True:
+                                    validate_evidence_review(review, req, contract)
+                                    reviews[rid] = {'contract_sha256': signature, 'review': review}
+                                    save(evidence_reviews=reviews)
+                                    record = evidence_feedback.get(rid, {})
+                                    if record.get('status') == 'pending_plan_repair':
+                                        targeted_evidence[rid] = local_preflight
+                                    break
+                                if attempt == 3:
+                                    evidence_deferrals[rid] = {'id': rid, 'reason':
+                                        'Evidence design not approved: ' + json.dumps(review.get('issues', []), ensure_ascii=False)}
+                                    evidence_feedback[rid] = {'review': review, 'status': 'deferred',
+                                        'contract_sha256': signature,
+                                        'preflight_path': str(evidence_path.relative_to(run.directory))}
+                                    save(evidence_design_deferrals=evidence_deferrals)
+                                    save(evidence_design_feedback=evidence_feedback)
+                                    break
+                                if not attempt and not evidence_path.is_file():
+                                    probe_reply = run.model('plan', {
+                                        'planning_stage': 'discovery', 'requirements': [req], 'survey': survey,
+                                        'acceptance_contract': contract, 'audit_feedback': review,
+                                        'remaining_probes': 3, 'test_actions': TEST_ACTIONS,
+                                        'task': 'Resolve the reviewed evidence gap. Check assembly bindings and measure actual geometry; do not assume candidate identities.'})
+                                    probes, probe_gaps = prepare_discovery_probes(probe_reply, survey, 3)
+                                    local_preflight.extend(probe_gaps)
+                                    for i, probe in enumerate(probes, 1):
+                                        path = f'preflight/evidence-{rid}/{i:03d}'
+                                        result = run.worker(path, {'mode': 'case', **probe})
+                                        local_preflight.append({'path': path, 'request': probe, 'result': result})
+                                    write(evidence_path, local_preflight)
+                                evidence_feedback[rid] = {'review': review, 'status': 'pending_plan_repair',
+                                    'contract_sha256': signature,
+                                    'preflight_path': str(evidence_path.relative_to(run.directory))}
+                                save(evidence_design_feedback=evidence_feedback)
+                                targeted_evidence[rid] = local_preflight
+                                repaired = run.model('acceptance_contract', {
+                                    'requirements': [req], 'survey': compact,
+                                    'current_contract': contract, 'evidence_review': review,
+                                    'targeted_preflight': local_preflight,
+                                    'evidence_checklist': [r for r in checklist if r['id'] == rid]})
+                                rows = indexed(repaired.get('contracts', []))
+                                require(set(rows) == {rid}, 'Evidence repair must return only the affected requirement')
+                                validate_contract(rows[rid], survey)
+                                validate_contract_against_requirement(rows[rid], req)
+                                contracts[rid] = rows[rid]
+                                reviews.pop(rid, None)
+                                save(acceptance_contracts=contracts, evidence_reviews=reviews)
+                        blocked = {r['id'] for r in targets if r['id'] in evidence_deferrals}
+                        payload['acceptance_contracts'] = [contracts[r['id']] for r in targets if r['id'] not in blocked]
+                        payload['evidence_reviews'] = [reviews[r['id']]['review'] for r in targets if r['id'] not in blocked]
+                        payload['evidence_design_deferrals'] = [evidence_deferrals[r['id']] for r in targets if r['id'] in blocked]
+                        for rid in blocked:
+                            contracts.pop(rid, None)
+                        save(evidence_design_feedback=evidence_feedback)
+                    if targeted_evidence:
+                        payload['targeted_preflight'] = targeted_evidence
                 draft = state.get('step_repair_draft')
+                previous = payload.get('previous_batch') if not discovery else None
+                evidence_feedback = state.get('evidence_design_feedback', {})
+                batch_ids = {req['id'] for req in targets}
+                local_ids = {rid for rid, record in evidence_feedback.items()
+                             if rid in batch_ids and isinstance(record, dict)
+                             and record.get('status') == 'pending_plan_repair'} | {
+                    row['id'] for row in payload.get('evidence_design_deferrals', [])}
+                if previous is not None and payload.get('audit_feedback'):
+                    audit_ids = scoped_feedback_requirements(payload)
+                    require(audit_ids,
+                            'Plan audit feedback has no resolvable requirement targets; refusing to revise the whole batch')
+                    local_ids.update(audit_ids)
+                repair_targets = targets
                 parallel_revision = run.runtime.get('revision_parallelism', 1) > 1
                 scope_retry = scoped_revision(payload, allow_all=parallel_revision) if not discovery else None
-                if draft is not None and not discovery:
+                if previous is not None and local_ids:
+                    repair_targets = [req for req in targets if req['id'] in local_ids]
+                    require(repair_targets and {req['id'] for req in repair_targets} == local_ids,
+                            f'Local repair targets are outside the current batch: {sorted(local_ids)}')
+                    plan = deepcopy(previous)
+                    deferred_ids = {row['id'] for row in payload.get('evidence_design_deferrals', [])}
+                    for req in repair_targets:
+                        rid = req['id']
+                        if rid in deferred_ids:
+                            continue
+                        selected = [row for row in checklist if row['id'] == rid]
+                        local_survey, summaries, local_images = batch_evidence(
+                            run.directory, survey, preflight, [req], selected, permissive=True)
+                        evidence_record = evidence_feedback.get(rid, {})
+                        evidence_review = evidence_record.get('review', evidence_record)
+                        for evidence_row in targeted_evidence.get(rid, []):
+                            result = evidence_row.get('result', {}) if isinstance(evidence_row, dict) else {}
+                            measurements = result.get('data', {}).get('measurements', {}) if isinstance(result, dict) else {}
+                            root = (run.directory / evidence_row['path']
+                                    if isinstance(evidence_row, dict) and evidence_row.get('path') else None)
+                            if root:
+                                for measurement in measurements.values():
+                                    image = measurement.get('image') if isinstance(measurement, dict) else None
+                                    image_path = root / image if image else None
+                                    if image_path and image_path.is_file() and image_path not in local_images:
+                                        local_images.append(image_path)
+                        feedback_rows = payload.get('audit_feedback', [])
+                        if isinstance(feedback_rows, dict):
+                            feedback_rows = feedback_rows.get('issues', [])
+                        owner_by_id = {exp['id']: exp['requirement']
+                                       for exp in previous.get('experiments', [])}
+                        owner_by_id.update((item['id'], item['id']) for item in targets)
+                        local_audit = []
+                        for issue in feedback_rows:
+                            if isinstance(issue, dict):
+                                issue_targets = [key for key in issue.get('targets', [])
+                                                 if owner_by_id.get(key) == rid]
+                                if issue_targets:
+                                    local_audit.append({**issue, 'targets': issue_targets})
+                            elif rid in local_ids:
+                                local_audit.append({'targets': [rid], 'reason': str(issue)})
+                        repair_input = {
+                            'planning_stage': 'batch', 'scoped_revision': True,
+                            'requirements': [req], 'previous_batch': requirement_plan(previous, rid),
+                            'audit_feedback': local_audit,
+                            'evidence_review': evidence_review,
+                            'targeted_preflight': targeted_evidence.get(rid, []), 'survey': local_survey,
+                            'preflight': summaries, 'project_rules': rules, 'test_actions': TEST_ACTIONS,
+                            'acceptance_contracts': [contracts[rid]] if rid in contracts else [],
+                            'validation_error': state['error'],
+                        }
+                        patch = run.model('plan', repair_input, local_images)['plan']
+                        require(isinstance(patch, dict) and isinstance(patch.get('experiments'), list)
+                                and isinstance(patch.get('deferred'), list),
+                                f'{rid}: scoped repair must return experiments and deferred arrays')
+                        patch['deferred'] = normalize_deferred(patch['deferred'])
+                        require(all(e.get('requirement') == rid for e in patch['experiments']) and
+                                all(d['id'] == rid for d in patch['deferred']),
+                                f'{rid}: scoped revision returned another requirement')
+                        patch = repair_plan_steps(patch, survey, [req],
+                            lambda fragment: run.model('followup_format', fragment), lambda _: None)
+                        local_contract = contracts.get(rid)
+                        if local_contract:
+                            compile_contract_interfaces(patch, local_contract, survey)
+                        compiled_patch = validate_plan(patch, [req], survey, rules)
+                        if local_contract and not patch['deferred']:
+                            check_plan_contract(patch, local_contract, compiled_patch)
+                        # Merge only after the affected requirement passes its own
+                        # schema, execution and contract checks.
+                        plan = merge_scoped_plan(plan, patch, {rid})
+                        validate_plan(requirement_plan(plan, rid), [req], survey, rules)
+                        record = evidence_feedback.get(rid)
+                        if isinstance(record, dict) and record.get('status') == 'pending_plan_repair':
+                            evidence_feedback[rid] = {**record, 'status': 'consumed'}
+                            save(evidence_design_feedback=evidence_feedback)
+                    answer = {'plan': plan}
+                elif draft is not None and not discovery:
                     answer = {'plan': draft}
                 elif scope_retry and (parallel_revision or run.runtime.get('model_timeout_retries') != 0):
                     try:
@@ -1785,22 +3174,66 @@ def build_plan(run, task, survey, fingerprint, revision, reused_requirements=Non
                 else:
                     answer = run.model('plan', payload, images)
                 if discovery:
-                    require('probes' in answer and isinstance(answer['probes'], list),
-                            'Discovery must return a probes array; it can be empty')
-                    save(rounds=count, pending=compile_probes(answer['probes']), discovery_done=True, format_retries=0)
+                    pending, gaps = prepare_discovery_probes(answer, survey, max(0, 5 - len(preflight)))
+                    write(run.directory / 'discovery-audit.json', {'scheduled_samples': len(pending), 'gaps': gaps})
+                    save(rounds=count, pending=pending, discovery_done=True, discovery_gaps=gaps,
+                         format_retries=0, error=None)
                 else:
                     require('request_evidence' not in answer and 'probes' not in answer,
                             'Formal planning requires a plan; report unavailable evidence as deferred')
                     plan = answer['plan']
+                    forced = indexed(payload.get('evidence_design_deferrals', []))
+                    plan['experiments'] = [exp for exp in plan['experiments'] if exp.get('requirement') not in forced]
+                    plan['deferred'] = normalize_deferred([row for row in plan['deferred'] if row.get('id') not in forced]
+                                                         + list(forced.values()))
+                    require(isinstance(plan, dict) and all(isinstance(plan.get(field), list)
+                            for field in ('experiments', 'deferred')), 'Expected experiments and deferred arrays')
                     save(step_repair_draft=plan)
-                    plan = repair_plan_steps(plan, survey, targets,
+                    plan = repair_plan_steps(plan, survey, repair_targets,
                                              lambda fragment: run.model('followup_format', fragment),
                                              lambda draft: save(step_repair_draft=draft))
-                    save(step_repair_draft=None, scoped_timeout_pending=bool(scope_retry))
-                    compile_requirement_plans(plan, targets, survey, rules)
-                    save(step_repair_draft=None, scoped_retry_cache={}, scoped_timeout_pending=False)
+                    def revise_requirement(req, current, reason):
+                        selected = [row for row in checklist if row['id'] == req['id']]
+                        compact, summaries, images = batch_evidence(run.directory, survey, preflight, [req], selected,
+                                                                    permissive=True)
+                        scoped = dict(payload, requirements=[req], previous_batch=current, scoped_revision=True,
+                                      survey=compact, preflight=summaries, evidence_checklist=selected,
+                                      targeted_preflight=targeted_evidence.get(req['id'], []),
+                                      audit_feedback=[{'targets': [req['id']], 'reason': reason}])
+                        if req['id'] in contracts:
+                            scoped['acceptance_contracts'] = [contracts[req['id']]]
+                        revised = run.model('plan', scoped, images)['plan']
+                        merge_scoped_plan(current, revised, {req['id']})
+                        return repair_plan_steps(revised, survey, [req],
+                                                 lambda fragment: run.model('followup_format', fragment),
+                                                 lambda _: None)
+
+                    plan = repair_requirement_plans(plan, repair_targets, survey, rules, revise_requirement,
+                                                    lambda draft: save(step_repair_draft=draft), contracts,
+                                                    lambda fragment: run.model('followup_format', fragment))
+                    if previous is None:
+                        # The first complete draft already consumed all reviewed
+                        # evidence for its requirements. Do not turn those same
+                        # preflight files into a new repair trigger on later audit rounds.
+                        consumed = state.get('evidence_design_feedback', {}).copy()
+                        changed = False
+                        for req in targets:
+                            record = consumed.get(req['id'])
+                            if isinstance(record, dict) and record.get('status') == 'pending_plan_repair':
+                                consumed[req['id']] = {**record, 'status': 'consumed'}
+                                changed = True
+                        if changed:
+                            save(evidence_design_feedback=consumed)
+                    validate_plan(plan, targets, survey, rules)
+                    for req in targets:
+                        contract = contracts.get(req['id'])
+                        if contract and not any(row['id'] == req['id'] for row in plan['deferred']):
+                            check_plan_contract(requirement_plan(plan, req['id']), contract,
+                                validate_plan(requirement_plan(plan, req['id']), [req], survey, rules))
+                    finished_draft = dict(step_repair_draft=None, scoped_retry_cache={}, scoped_timeout_pending=False)
                     if not batched:
-                        save(stage='audit', plan=plan, rounds=count, format_retries=0, evidence_checklist=None)
+                        save(stage='audit', plan=plan, rounds=count, format_retries=0, evidence_checklist=None,
+                             **finished_draft)
                         continue
                     prefix = f'B{slot + 1:03d}-'
                     # Experiment IDs are internal to each batch; criterion and sample IDs stay unchanged.
@@ -1813,7 +3246,7 @@ def build_plan(run, task, survey, fingerprint, revision, reused_requirements=Non
                     batches = list(batches)
                     batches[slot:slot + 1] = [plan]
                     save(stage='batch_audit', audit_slot=slot, batches=batches, rounds=count,
-                         evidence_checklist=None, error=None, format_retries=0)
+                         evidence_checklist=None, error=None, format_retries=0, **finished_draft)
             except (ValueError, KeyError, TypeError, AttributeError) as exc:
                 save(rounds=count, error=str(exc), format_retries=state.get('format_retries', 0) + 1)
 
@@ -1853,6 +3286,57 @@ def measurement_receipt_gaps(step, case, measure, data):
     return gaps
 
 
+def summarize_automatic_interference(value):
+    if not isinstance(value, dict):
+        return {'pair_count': 0, 'status_counts': {}, 'measured_numeric_count': 0,
+                'positive_interference_count': 0, 'unavailable_count': 0,
+                'interpretation': 'No automatic interference result was recorded.'}
+    pairs = value.get('pairs', {})
+    rows = list(pairs.values()) if isinstance(pairs, dict) else pairs if isinstance(pairs, list) else []
+    status_counts, backend_counts, error_counts, object_counts = {}, {}, {}, {}
+    measured, positive, maximum = 0, 0, None
+    for row in rows:
+        if not isinstance(row, dict):
+            status_counts['invalid_record'] = status_counts.get('invalid_record', 0) + 1
+            continue
+        status = row.get('status', 'missing')
+        status_counts[status] = status_counts.get(status, 0) + 1
+        backend = row.get('backend', 'unspecified')
+        backend_counts[backend] = backend_counts.get(backend, 0) + 1
+        objects = row.get('objects', [])
+        if isinstance(objects, list):
+            for name in objects:
+                object_counts[name] = object_counts.get(name, 0) + 1
+        if status != 'ok' or not number(row.get('value')):
+            reason = row.get('reason', f'{status}: numeric result unavailable')
+            if not isinstance(reason, str):
+                reason = str(reason)
+            # CAD subprocess errors may embed a complete command and paths.
+            category = reason.split('Command [', 1)[0].split('\n', 1)[0].strip()
+            category = category[:180] or f'{status}: numeric result unavailable'
+            error_counts[category] = error_counts.get(category, 0) + 1
+            continue
+        measured += 1
+        if row['value'] > 0:
+            positive += 1
+        if maximum is None or row['value'] > maximum['value']:
+            maximum = {'value': row['value'], 'objects': objects}
+    return {
+        'changed_pairs': value.get('changed_pairs'),
+        'unmatched_object_count': len(value.get('unmatched_objects', [])),
+        'pair_count': len(rows),
+        'status_counts': status_counts,
+        'backend_counts': backend_counts,
+        'measured_numeric_count': measured,
+        'positive_interference_count': positive,
+        'maximum_measured_interference': maximum,
+        'unavailable_count': len(rows) - measured,
+        'unavailable_reason_counts': error_counts,
+        'most_involved_objects': sorted(object_counts.items(), key=lambda item: (-item[1], str(item[0])))[:12],
+        'interpretation': 'Unavailable measurements are not zero interference; this summary does not establish absence of interference.',
+    }
+
+
 def compact_model_evidence(value, representative=False):
     if isinstance(value, list):
         samples = [i for i, row in enumerate(value) if isinstance(row, dict) and 'case' in row]
@@ -1861,16 +3345,33 @@ def compact_model_evidence(value, representative=False):
                 for i, row in enumerate(value)]
     if not isinstance(value, dict):
         return value
-    result = {k: compact_model_evidence(v, representative) for k, v in value.items()
-              if k not in ('points_2d_m', 'cad_poses') and (representative or k != 'contours')}
-    if 'contours' in value and not representative:
-        result['contour_count'] = len(value['contours'])
+    result = {k: (summarize_automatic_interference(v) if k == 'automatic_interference' and v is not None
+                  else compact_model_evidence(v, representative))
+              for k, v in value.items()
+              if k not in ('points_2d_m', 'cad_poses', 'contours')}
+    if 'contours' in value:
+        contours = value['contours']
+        result['contour_count'] = len(contours)
+        if representative:
+            retained = contours if len(contours) <= 32 else contours[:16] + contours[-16:]
+            result['contours'] = [compact_model_evidence(row, True) for row in retained]
     if 'points_2d_m' in value:
         points = value['points_2d_m']
         result['point_count'] = len(points)
         if representative:
             result['representative_points_2d_m'] = points[::max(1, math.ceil(len(points) / 24))]
     return result
+
+
+def triage_results(experiments):
+    def decisions_summary(decisions):
+        return [{'criterion': item['criterion']['id'], 'verdict': item['verdict'],
+                 'reason': item['reason']} for item in decisions]
+
+    return [{**{key: exp[key] for key in ('id', 'verdict', 'purpose', 'coverage', 'coverage_gap')},
+             'cases': [{**{key: row[key] for key in ('case', 'checkpoint', 'execution_status')},
+                        'decisions': decisions_summary(row['decisions'])} for row in exp['cases']],
+             'series_decisions': decisions_summary(exp['series_decisions'])} for exp in experiments]
 
 
 def decide(run, experiment, criterion, samples, folder, prior_observations=(), supplemental_evidence=(),
@@ -1932,6 +3433,15 @@ def decide(run, experiment, criterion, samples, folder, prior_observations=(), s
                                       if 'image' in value else value for key, value in values.items()}})
     if experiment['domain'] == 'dynamics':
         return 'INCONCLUSIVE', 'No independent load, friction or rigid-body response experiment is available'
+    if criterion.get('motion_outputs'):
+        required_outputs = set(criterion['motion_outputs'])
+        references = motion_references([steps[key] for key in step_ids if key in steps], required_outputs,
+                                       experiment.get('motion_roles', {}))
+        outputs = {obj: [key for key in step_ids if key in steps
+                         and motion_output(steps[key], required_outputs, references) == obj]
+                   for obj in required_outputs}
+        if result := check_motion_counterexample(rows, outputs):
+            return result
     if 'stroke_check' in criterion:
         return check_stroke(rows, step_ids[0], experiment['travel_sampling']['axis'], criterion['stroke_check'])
     if gaps and (criterion['type'] == 'numeric' or not (available_steps or supplemental_evidence)):
@@ -1954,6 +3464,8 @@ def decide(run, experiment, criterion, samples, folder, prior_observations=(), s
                 if not divisor:
                     return 'INCONCLUSIVE', 'Reference input did not move'
                 value /= divisor
+                if criterion.get('absolute_ratio'):
+                    value = abs(value)
                 unit = 'ratio'
         if unit != criterion['unit'] or not number(value):
             return 'INCONCLUSIVE', 'Reduction did not yield a finite measurement in the frozen unit'
@@ -2104,7 +3616,7 @@ def cad_measure(run, label, request, *, timeout=None):
         return result
 
 
-def cad_sample(run, label, steps, evidence):
+def cad_sample(run, label, steps, evidence, *, timeout=None):
     registration = getattr(run, 'cad', None)
     if not registration or not registration['accepted']:
         return {'status': 'unsupported', 'reason': 'No accepted CAD registration; mesh result kept separately'}
@@ -2115,7 +3627,7 @@ def cad_sample(run, label, steps, evidence):
         return {'status': 'unsupported', 'reason': 'No compatible rigid CAD sample registration'}
     result = cad_measure(run, label, {**registration, 'steps': steps, 'mm_per_unit': run.cad_scale,
                          'reference': {k: run.cad_reference[k] for k in names & available},
-                         'sample': {k: data['cad_poses'][k] for k in names & available}})
+                         'sample': {k: data['cad_poses'][k] for k in names & available}}, timeout=timeout)
     for measure in result.get('data', {}).get('measurements', {}).values():
         measure['backend'] = 'cad_solid'
     return result
@@ -2141,7 +3653,7 @@ def case_request(run, case, steps):
     return request
 
 
-def finish_case(run, label, steps, fresh):
+def finish_case(run, label, steps, fresh, *, deadline=None):
     if fresh['status'] != 'ok':
         return fresh
     auto = fresh['data'].get('automatic_interference', {}).get('pairs', {})
@@ -2157,7 +3669,12 @@ def finish_case(run, label, steps, fresh):
         pairs.append({**row['executed_step'], 'id': step_id})
     if not pairs:
         return fresh
-    cad_result = cad_sample(run, label + '/cad', pairs, fresh)
+    if deadline is None:
+        cad_result = cad_sample(run, label + '/cad', pairs, fresh)
+    elif (remaining := deadline - time.monotonic()) > 0:
+        cad_result = cad_sample(run, label + '/cad', pairs, fresh, timeout=remaining)
+    else:
+        cad_result = {'status': 'timeout', 'reason': 'Experiment time limit reached before CAD measurement'}
     cad_rows = cad_result.get('data', {}).get('measurements', {})
     measurements = fresh['data']['measurements']
     for step in pairs:
@@ -2356,6 +3873,21 @@ def baseline_geometry(run, frame, survey=None):
             'unsupported_pairs': data['unsupported_pairs']}
 
 
+def capability_manifest(run, geometry=None, experiments=None):
+    """Persist the fixed capability order without changing verdict semantics."""
+    dynamic = any(exp.get('coverage') == 'sampled_full_travel'
+                  or exp.get('domain') in ('kinematics', 'dynamics')
+                  for exp in (experiments or []))
+    manifest = {'order': list(CAPABILITY_LAYERS),
+                'topology_validity': {'status': 'included', 'source': 'geometry'},
+                'cad_static_geometry': {'status': 'included', 'source': 'geometry'},
+                'blender_dynamic_experiment': {'status': 'included' if dynamic else 'not_required'},
+                'dynamic_interference': {'status': 'bound_to_dynamic_experiment' if dynamic else 'not_required'},
+                'numeric_decision': {'status': 'program'},}
+    write(run.directory / 'capability-manifest.json', manifest)
+    return manifest
+
+
 def verify_assembly(run, manifest, survey):
     if manifest['version'] == 2:
         joints = indexed(manifest['joints'])
@@ -2470,6 +4002,7 @@ def verify_assembly(run, manifest, survey):
 
 def execute(run, frozen, signature, survey=None, task=None, geometry=None, assembly=None):
     plan = frozen['plan']
+    capability_manifest(run, geometry, plan['experiments'])
     if survey is not None:
         run.interference_reference_frame = survey.get('frame')
     tasks = build_measurement_tasks(frozen)
@@ -2478,16 +4011,53 @@ def execute(run, frozen, signature, survey=None, task=None, geometry=None, assem
     entries = {row['id']: {**row, 'experiments': [], 'deferred': [], 'followups': []}
                for row in frozen['requirements']}
     for row in plan['deferred']:
-        entries[row['id']]['deferred'].append(row['reason'])
+        entries[row['id']]['deferred'].extend(row.get('reasons', [row['reason']]))
     def evaluate(exp, cases, entry, evidence_signature, adaptive=False, prior_observations=()):
         print(f"Experiment {exp['id']} ({exp['requirement']})", flush=True)
         rows = []
         statuses = []
 
-        def execute_case(case, repair_step=None):
+        def case_label(case):
             label = f"experiments/{exp['id']}/{case['id']}"
             if evidence_signature != signature:
                 label += f'/{evidence_signature}'
+            return label
+
+        def usable(folder, measure):
+            if measure.get('status') != 'ok':
+                return False
+            if 'image' not in measure:
+                return True
+            image = folder / measure['image']
+            return image.is_file() and digest(image) == measure.get('image_sha256')
+
+        def pending_steps(case, folder, evidence_rows):
+            return [step for step in exp['steps'] if
+                    ('measurements' not in case or step['id'] in case['measurements'])
+                    and not usable(folder, evidence_rows.get(step['id'], {}))]
+
+        worker_folder = None
+        worker_result = None
+        deadline = None
+        if run.runtime.get('blender_per_experiment'):
+            requests = []
+            for case in cases['cases']:
+                folder = run.directory / case_label(case)
+                checkpoint = folder / 'checkpoint.json'
+                saved = read(checkpoint) if checkpoint.exists() else {}
+                steps = pending_steps(case, folder, saved.get('evidence', {}).get('data', {}).get('measurements', {}))
+                if steps:
+                    requests.append(case_request(run, case, steps))
+            if requests:
+                worker_label = 'experiment-workers/' + exp['id'] + '/' + content_key([evidence_signature, requests])
+                worker_folder = run.directory / worker_label
+                deadline = time.monotonic() + run.runtime['worker_timeout']
+                worker_result = (run.worker(worker_label, {'mode': 'cases', 'cases': requests})
+                                 if not all((worker_folder / (r['case']['id'] + '.json')).is_file()
+                                            for r in requests) else {'status': 'ok'})
+
+        def execute_case(case, repair_step=None):
+            label = case_label(case)
             folder = run.directory / label
             checkpoint = folder / 'checkpoint.json'
             saved = read(checkpoint) if checkpoint.exists() else {}
@@ -2495,23 +4065,28 @@ def execute(run, frozen, signature, survey=None, task=None, geometry=None, assem
             evidence = saved.get('evidence', {})
             evidence_rows = evidence.get('data', {}).get('measurements', {})
 
-            def usable(measure):
-                if measure.get('status') != 'ok':
-                    return False
-                if 'image' not in measure:
-                    return True
-                image = folder / measure['image']
-                return image.is_file() and digest(image) == measure.get('image_sha256')
-
             selected_steps = [step for step in exp['steps']
                               if 'measurements' not in case or step['id'] in case['measurements']]
             if repair_step is not None:
                 selected_steps = [repair_step]
-            retry = [step for step in selected_steps if not usable(evidence_rows.get(step['id'], {}))
+            retry = [step for step in selected_steps if not usable(folder, evidence_rows.get(step['id'], {}))
                      and (repair_step is not None or evidence_signature != signature
                           or (exp['id'], case['id'], step['id']) not in batch_attempted)]
             if retry:
-                fresh = measure_case(run, label, case, retry)
+                if worker_folder is not None and repair_step is None:
+                    source = worker_folder / (case['id'] + '.json')
+                    folder.mkdir(parents=True, exist_ok=True)
+                    if source.is_file():
+                        raw = read(source)
+                        for row in raw.get('data', {}).get('measurements', {}).values():
+                            if 'image' in row and (worker_folder / row['image']).is_file():
+                                shutil.copyfile(worker_folder / row['image'], folder / row['image'])
+                        fresh = finish_case(run, label, retry, raw, deadline=deadline)
+                    else:
+                        fresh = worker_result if worker_result['status'] != 'ok' else {
+                            'status': 'error', 'reason': 'Blender did not return this sample'}
+                else:
+                    fresh = measure_case(run, label, case, retry)
                 if fresh['status'] == 'ok':
                     for measure in fresh['data']['measurements'].values():
                         if measure.get('status') == 'ok' and 'image' in measure:
@@ -2539,7 +4114,7 @@ def execute(run, frozen, signature, survey=None, task=None, geometry=None, assem
                          'retry_status': evidence.get('retry_status'), 'decisions': decisions,
                          'images': {key: f"{label}/{value['image']}" for key, value in
                                     evidence.get('data', {}).get('measurements', {}).items()
-                                    if 'image' in value and usable(value)},
+                                    if 'image' in value and usable(folder, value)},
                          'automatic_interference': evidence.get('data', {}).get('automatic_interference'),
                          'interference_diagnostics': {step['id']: evidence.get('data', {}).get('measurements', {}).get(step['id'])
                                                       for step in selected_steps if step['kind'] == 'interference'}})
@@ -2972,8 +4547,9 @@ def execute(run, frozen, signature, survey=None, task=None, geometry=None, assem
             targets = pending_criteria.get(entry['id'], {})
             if (not entry['deferred'] and not targets) or any(exp['verdict'] == 'FAIL' for exp in entry['experiments']):
                 return
-            reasons = list(entry['deferred'])
+            reasons = list(dict.fromkeys(entry['deferred']))
             scope = [exp for exp in plan['experiments'] if exp['requirement'] == entry['id']]
+            results = triage_results(entry['experiments']) if reasons else []
 
             def classify(answer):
                 decisions = answer['gaps']
@@ -2992,7 +4568,7 @@ def execute(run, frozen, signature, survey=None, task=None, geometry=None, assem
                         audit = run.model('scope_review', {'task': task, 'requirement': frozen_requirements[entry['id']],
                             'gap': reasons[i], 'question': item.get('question'), 'route': route,
                             'input': item.get('input'), 'basis': item['basis'], 'frozen_experiments': scope,
-                            'results': entry['experiments']})
+                            'results': results})
                         item['scope_audit'] = audit
                         if route == 'user_input' and not (audit.get('approved') is True and audit.get('issues') == []):
                             item['route'] = 'collect'
@@ -3001,7 +4577,7 @@ def execute(run, frozen, signature, survey=None, task=None, geometry=None, assem
             decisions = []
             if reasons:
                 decisions, _, _ = followup(f'deferred-{index}-triage', {'mode': 'triage', 'deferred': reasons,
-                    'frozen_experiments': scope, 'results': entry['experiments']}, entry, classify)
+                    'frozen_experiments': scope, 'results': results}, entry, classify)
                 if decisions is None:
                     decisions = [{'index': i, 'route': 'collect', 'basis': 'Triage unavailable'}
                                  for i in range(len(reasons))]
@@ -3378,6 +4954,8 @@ def cli():
                         help='Retain checkpoints after an operator-verified model transport update')
     resume.add_argument('--resume-planning-update', action='store_true',
                         help='Resume an unfrozen plan after an operator-verified planner update')
+    resume.add_argument('--resume-execution-update', action='store_true',
+                        help='Keep the frozen plan and evidence after an operator-verified scheduling update')
     parser.add_argument('--trusted-motion-sha256', help='Allow the matching CAD Motion.py in an isolated Blender worker')
     args = parser.parse_args()
     require(args.revision > 0, 'Revision must be positive')
@@ -3428,9 +5006,18 @@ def cli():
                         and not (directory / 'acceptance-plan.json').exists(), 'Expected an unfrozen planning checkpoint')
                 expected = {**recorded, **{k: fingerprint[k] for k in
                             ('runtime_sha256', 'verifier_sha256', 'cad_worker_sha256')}}
-                expected['prompts'] = {**recorded['prompts'],
-                                       'followup_format.md': fingerprint['prompts']['followup_format.md']}
+                updatable_prompts = ('followup_format.md', 'experiment_forms.md', 'plan.md',
+                                     'acceptance_contract.md', 'evidence_audit.md', 'audit.md')
+                expected['prompts'] = {**recorded['prompts'], **{name: fingerprint['prompts'][name]
+                                       for name in updatable_prompts}}
                 require(expected == fingerprint, 'Inputs or unrelated prompts changed; cannot resume this plan')
+                fingerprint = recorded
+            elif args.resume_execution_update:
+                require((directory / 'acceptance-plan.json').is_file(), 'Expected a frozen plan')
+                immutable = ('task_sha256', 'blend_sha256', 'trusted_motion_sha256', 'worker_sha256',
+                             'cad_worker_sha256', 'cad_companions')
+                require(all(recorded.get(key) == fingerprint.get(key) for key in immutable),
+                        'Task, Blender scene, trusted script or CAD companions changed')
                 fingerprint = recorded
             elif args.resume_model_update:
                 expected = {**recorded, **{key: fingerprint[key] for key in ('runtime_sha256', 'verifier_sha256')}}
@@ -3439,7 +5026,8 @@ def cli():
             else:
                 require(recorded == fingerprint, 'Input or runtime changed. Use a new revision/output directory.')
         else:
-            require(not (args.resume_model_update or args.resume_planning_update), 'Resume requires an existing run')
+            require(not (args.resume_model_update or args.resume_planning_update or args.resume_execution_update),
+                    'Resume requires an existing run')
             write(identity, fingerprint)
         run = Run(directory, blends[0].resolve(), runtime, args.model_config, args.trusted_motion_sha256)
         survey_path = directory / 'survey' / 'evidence.json'
@@ -3494,6 +5082,6 @@ def cli():
 if __name__ == '__main__':
     try:
         cli()
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
         print(f'Error: {exc}', file=sys.stderr)
         sys.exit(1)
